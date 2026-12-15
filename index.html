@@ -1,0 +1,144 @@
+<!-- =====================================================================
+     POTONGAN TAHAP 2 untuk index.html  (bukan halaman utuh, tempel per bagian)
+     ===================================================================== -->
+
+
+<!-- ===== BAGIAN A — Tempel di <head>, tepat SEBELUM <link rel="stylesheet" href="style.css"> ===== -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+
+
+<!-- ===== BAGIAN B — GANTI seluruh <section id="belajar-view"> ... </section> lama dengan ini ===== -->
+<section id="belajar-view" class="view" data-view="belajar" hidden>
+
+  <!-- Daftar folder -->
+  <div id="folder-list-view">
+    <div class="flex items-start justify-between gap-3 flex-wrap mb-5">
+      <div>
+        <h2 class="page-title">Ruang Belajar</h2>
+        <p class="muted text-sm mt-1">Satu folder untuk satu topik atau mata pelajaran.</p>
+      </div>
+      <button type="button" class="btn-primary" data-action="new-source"><i data-lucide="plus" class="w-4 h-4"></i> Sumber Materi</button>
+    </div>
+
+    <div id="folder-list" class="folder-grid"></div>
+
+    <div id="folder-empty" class="card empty-state" hidden>
+      <span class="empty-icon"><i data-lucide="book-open" class="w-8 h-8"></i></span>
+      <h3 class="text-lg font-bold mt-4">Belum ada folder belajar</h3>
+      <p class="muted mt-1 max-w-sm">Klik <strong>+ Sumber Materi</strong> untuk membuat folder pertamamu dari catatan, PDF, atau foto buku.</p>
+      <button type="button" class="btn-secondary mt-5" data-action="new-source"><i data-lucide="plus" class="w-4 h-4"></i> Sumber Materi</button>
+    </div>
+  </div>
+
+  <!-- Isi folder (diisi oleh study-manager.js) -->
+  <div id="folder-detail-view" hidden>
+    <div id="folder-detail"></div>
+  </div>
+</section>
+
+
+<!-- ===== BAGIAN C — Tempel SEBELUM <div id="toast" class="toast" ...> ===== -->
+
+<!-- Modal: Input Sumber Materi -->
+<div id="source-modal" class="modal" hidden>
+  <div class="modal-backdrop" data-close-sm></div>
+  <div class="modal-panel wide" role="dialog" aria-modal="true" aria-labelledby="src-modal-title">
+    <div class="flex items-center justify-between mb-4">
+      <h2 id="src-modal-title" class="text-lg font-extrabold">Sumber Materi Baru</h2>
+      <button type="button" class="icon-btn" data-close-sm aria-label="Tutup"><i data-lucide="x" class="w-5 h-5"></i></button>
+    </div>
+
+    <!-- Hanya tampil saat membuat folder baru -->
+    <div id="src-folder-fields">
+      <label class="label" for="src-name">Nama folder</label>
+      <input id="src-name" class="input" type="text" maxlength="60" value="Study">
+
+      <label class="label mt-3" for="src-subject">Mata pelajaran</label>
+      <select id="src-subject" class="input"></select>
+
+      <div id="src-custom-wrap" class="mt-2" hidden>
+        <label class="label" for="src-custom">Nama mata pelajaran</label>
+        <input id="src-custom" class="input" type="text" maxlength="40" placeholder="Contoh: Bahasa Jepang">
+      </div>
+    </div>
+
+    <!-- Hanya tampil saat menambah ke folder yang sedang dibuka -->
+    <p id="src-folder-note" class="folder-note" hidden></p>
+
+    <p class="label mt-4">Cara memasukkan materi</p>
+    <div class="seg" role="tablist" aria-label="Metode input materi">
+      <button type="button" role="tab" class="seg-btn active" data-method="paste" aria-selected="true"><i data-lucide="clipboard-paste" class="w-4 h-4"></i> Copy-Paste</button>
+      <button type="button" role="tab" class="seg-btn" data-method="pdf" aria-selected="false"><i data-lucide="file-text" class="w-4 h-4"></i> PDF</button>
+      <button type="button" role="tab" class="seg-btn" data-method="image" aria-selected="false"><i data-lucide="image" class="w-4 h-4"></i> Gambar</button>
+    </div>
+
+    <!-- Tab 1: Copy-Paste -->
+    <div class="src-panel mt-3" data-panel="paste">
+      <label class="label" for="src-paste">Tempel catatan atau artikel</label>
+      <textarea id="src-paste" class="input reader-input" rows="9" placeholder="Tempel catatan atau artikel pelajaranmu di sini…"></textarea>
+    </div>
+
+    <!-- Tab 2: PDF -->
+    <div class="src-panel mt-3" data-panel="pdf" hidden>
+      <label class="label" for="src-pdf-file">Pilih file PDF</label>
+      <input id="src-pdf-file" class="file-input" type="file" accept=".pdf,application/pdf">
+      <p id="pdf-status" class="status" hidden></p>
+      <div id="pdf-text-wrap" class="mt-3" hidden>
+        <label class="label" for="pdf-text">Teks hasil ekstraksi (bisa diedit)</label>
+        <textarea id="pdf-text" class="input reader-input" rows="7"></textarea>
+      </div>
+    </div>
+
+    <!-- Tab 3: Gambar -->
+    <div class="src-panel mt-3" data-panel="image" hidden>
+      <label class="label" for="src-image-file">Pilih foto catatan atau halaman buku</label>
+      <input id="src-image-file" class="file-input" type="file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp">
+      <img id="img-preview" class="img-preview" alt="Pratinjau gambar yang dipilih" hidden>
+      <div id="ocr-bar" class="progress mt-3" hidden><div id="ocr-fill" class="progress-fill"></div></div>
+      <p id="ocr-status" class="status" hidden></p>
+      <div id="ocr-text-wrap" class="mt-3" hidden>
+        <label class="label" for="ocr-text">Teks yang terbaca dari gambar (bisa diedit)</label>
+        <textarea id="ocr-text" class="input reader-input" rows="6"></textarea>
+      </div>
+    </div>
+
+    <div class="flex justify-end gap-2 mt-5">
+      <button type="button" class="btn-secondary" data-close-sm>Batal</button>
+      <button type="button" id="src-save" class="btn-primary"><i data-lucide="check" class="w-4 h-4"></i> Oke, Simpan Materi</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: Ubah Nama Folder -->
+<div id="rename-modal" class="modal" hidden>
+  <div class="modal-backdrop" data-close-sm></div>
+  <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="rename-title">
+    <h2 id="rename-title" class="text-lg font-extrabold mb-3">Edit nama folder</h2>
+    <label class="label" for="rename-input">Nama folder</label>
+    <input id="rename-input" class="input" type="text" maxlength="60">
+    <div class="flex justify-end gap-2 mt-5">
+      <button type="button" class="btn-secondary" data-close-sm>Batal</button>
+      <button type="button" id="rename-save" class="btn-primary">Simpan nama</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: Lihat Isi Sumber -->
+<div id="viewer-modal" class="modal" hidden>
+  <div class="modal-backdrop" data-close-sm></div>
+  <div class="modal-panel wide" role="dialog" aria-modal="true" aria-labelledby="viewer-title">
+    <div class="flex items-start justify-between gap-3 mb-3">
+      <div class="min-w-0">
+        <h2 id="viewer-title" class="text-lg font-extrabold break-words"></h2>
+        <p id="viewer-meta" class="muted text-xs mt-1"></p>
+      </div>
+      <button type="button" class="icon-btn" data-close-sm aria-label="Tutup"><i data-lucide="x" class="w-5 h-5"></i></button>
+    </div>
+    <div id="viewer-body"></div>
+  </div>
+</div>
+
+
+<!-- ===== BAGIAN D — Tempel di paling bawah <body>, SETELAH <script src="app.js"></script> ===== -->
+<script src="study-manager.js"></script>
