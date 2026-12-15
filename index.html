@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="id" class="light" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nation Study V.2 — Ruang Belajar Mandiri Pelajar</title>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Lora:ital,wght@0,400;0,600;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Plus Jakarta Sans"', 'sans-serif'],
+            serif: ['"Lora"', 'Georgia', 'serif'],
+          }
+        }
+      }
+    };
+  </script>
+
+  <style>
+    button, [role="button"], label {
+      touch-action: manipulation;
+      cursor: pointer;
+    }
+
+    /* Marquee 1 Baris Bergerak ke Kanan Tanpa Batas */
+    .marquee-wrapper {
+      position: relative;
+      width: 100%;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      height: 30px;
+    }
+    .marquee-track-right {
+      display: flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      white-space: nowrap;
+      width: max-content;
+      will-change: transform;
+      animation: nsMarqueeRight 34s linear infinite;
+    }
+    .marquee-wrapper:hover .marquee-track-right,
+    .marquee-wrapper:active .marquee-track-right {
+      animation-play-state: paused;
+    }
+    @keyframes nsMarqueeRight {
+      0% { transform: translate3d(-50%, 0, 0); }
+      100% { transform: translate3d(0%, 0, 0); }
+    }
+
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+    /* Animasi Flashcard 3D */
+    .ns-perspective { perspective: 1200px; }
+    .ns-flip-inner {
+      position: relative;
+      width: 100%;
+      min-height: 250px;
+      transition: transform 0.6s cubic-bezier(0.4, 0.2, 0.2, 1);
+      transform-style: preserve-3d;
+    }
+    .ns-flip-inner.is-flipped { transform: rotateY(180deg); }
+    .ns-flip-front, .ns-flip-back {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      backface-visibility: hidden;
+      -webkit-backface-visibility: hidden;
+      border-radius: 1rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 1.5rem;
+    }
+    .ns-flip-back { transform: rotateY(180deg); }
+  </style>
+</head>
+<body class="bg-[#F4F7F4] text-[#1F2937] dark:bg-[#0B1310] dark:text-[#E5E7EB] font-sans min-h-screen flex flex-col antialiased transition-colors duration-200">
+
+  <!-- HEADER STICKY -->
+  <header class="sticky top-0 z-40 bg-[#1B4332] text-white shadow-md">
+    <div class="max-w-3xl mx-auto px-4 h-14 flex items-center justify-between">
+      <div class="flex items-center gap-2.5 cursor-pointer" data-nav-target="beranda">
+        <div class="h-9 w-9 rounded-xl bg-white/15 border border-white/15 flex items-center justify-center text-amber-300">
+          <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+        </div>
+        <div>
+          <div class="flex items-center gap-1.5">
+            <span class="text-lg font-extrabold tracking-tight leading-none">Nation Study</span>
+            <span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-500 text-white leading-none">V.2</span>
+          </div>
+          <span class="text-[10px] text-emerald-200/80 font-medium tracking-wider uppercase block mt-0.5">Ruang Belajar Mandiri</span>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-1.5 sm:gap-2">
+        <!-- Pintasan Halaman Cara Belajar & FAQ -->
+        <button type="button" data-nav-target="cara-belajar" title="Panduan Cara Belajar" class="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-[11px] font-bold text-emerald-100 transition">
+          💡 Cara Belajar
+        </button>
+        <button type="button" data-nav-target="faq" title="FAQ & Catatan Pengguna" class="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-[11px] font-bold text-amber-300 transition">
+          ❓ FAQ
+        </button>
+
+        <!-- Toggle Mode Gelap - Terang -->
+        <button id="theme-toggle-btn" type="button" title="Ganti Mode Gelap / Terang" class="h-9 w-9 rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 flex items-center justify-center transition">
+          <svg id="icon-sun" xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 hidden text-amber-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <svg id="icon-moon" xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 text-emerald-100" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+
+        <!-- Tombol Pengaturan -->
+        <button id="open-settings-btn" type="button" title="Pengaturan" class="h-9 w-9 rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 flex items-center justify-center transition">
+          <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 text-emerald-100" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- SUB-HEADER: TEKS BERGERAK KE KANAN TANPA BATAS -->
+    <div class="bg-[#122E22] text-emerald-100 text-[11px] border-t border-white/10 marquee-wrapper">
+      <div class="marquee-track-right">
+        <span class="inline-block whitespace-nowrap shrink-0 px-6">🌿 Selamat datang di Nation Study V.2 — Mendukung PDF, Word (.docx), Excel (.xlsx), Audio (.mp3), Foto & Teks</span>
+        <span class="inline-block whitespace-nowrap shrink-0 px-6 text-amber-300">⭐ Tips Belajar: Cek menu Cara Belajar di pojok atas untuk metode belajar efektif!</span>
+        <span class="inline-block whitespace-nowrap shrink-0 px-6">📅 Jangan lupa Check-In harian di menu Profil untuk kumpulkan poin & cetak Sertifikat Asli!</span>
+        <span class="inline-block whitespace-nowrap shrink-0 px-6 text-amber-300">📝 Punya ide atau menemukan bug? Tulis langsung di papan catatan halaman FAQ</span>
+        <span class="inline-block whitespace-nowrap shrink-0 px-6">🌿 Selamat datang di Nation Study V.2 — Mendukung PDF, Word (.docx), Excel (.xlsx), Audio (.mp3), Foto & Teks</span>
+        <span class="inline-block whitespace-nowrap shrink-0 px-6 text-amber-300">⭐ Tips Belajar: Cek menu Cara Belajar di pojok atas untuk metode belajar efektif!</span>
+        <span class="inline-block whitespace-nowrap shrink-0 px-6">📅 Jangan lupa Check-In harian di menu Profil untuk kumpulkan poin & cetak Sertifikat Asli!</span>
+        <span class="inline-block whitespace-nowrap shrink-0 px-6 text-amber-300">📝 Punya ide atau menemukan bug? Tulis langsung di papan catatan halaman FAQ</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- KONTEN UTAMA -->
+  <main class="flex-1 max-w-3xl w-full mx-auto px-4 pt-5 pb-28">
+
+    <!-- 1. BERANDA (TENGAH) -->
+    <section id="beranda-view" class="space-y-4">
+      <div class="rounded-2xl p-5 sm:p-7 text-white shadow-lg relative overflow-hidden" style="background: linear-gradient(135deg, #1B4332 0%, #24553F 60%, #163829 100%);">
+        <div class="space-y-3">
+          <span class="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider px-3 py-1 rounded-full bg-amber-500 text-white">
+            ✨ Semua Mata Pelajaran • V.2
+          </span>
+          <h1 class="text-xl sm:text-3xl font-extrabold leading-snug">
+            Pahami Pelajaran Lebih Cepat & Terstruktur
+          </h1>
+          <p class="text-xs sm:text-sm text-emerald-100/90 leading-relaxed font-serif max-w-xl">
+            Mendukung dokumen Word, tabel Excel, rekaman Audio MP3, file PDF, foto catatan, hingga teks—siap diubah menjadi rangkuman, slide, infografik, flashcard, dan kuis.
+          </p>
+          <div class="pt-1.5 flex flex-wrap items-center gap-2">
+            <button type="button" data-nav-target="belajar" class="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 active:scale-95 text-white font-bold text-xs sm:text-sm shadow-sm transition">
+              📚 Mulai Belajar
+            </button>
+            <button type="button" data-nav-target="cara-belajar" class="px-4 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 active:scale-95 text-white font-semibold text-xs sm:text-sm transition">
+              💡 Cara Belajar
+            </button>
+            <button type="button" data-nav-target="faq" class="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 text-emerald-100 font-semibold text-xs sm:text-sm transition">
+              ❓ FAQ & Catatan
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Status Pelajar -->
+      <div class="grid grid-cols-3 gap-2.5 sm:gap-3.5">
+        <div class="rounded-2xl bg-white dark:bg-[#16221D] border border-gray-200 dark:border-[#263A32] p-3.5 text-center shadow-xs">
+          <div class="text-[11px] opacity-65 font-semibold">Study Streak</div>
+          <div class="text-base sm:text-xl font-extrabold text-[#1B4332] dark:text-emerald-400 mt-0.5" id="home-streak">1 Hari</div>
+        </div>
+        <div class="rounded-2xl bg-white dark:bg-[#16221D] border border-gray-200 dark:border-[#263A32] p-3.5 text-center shadow-xs">
+          <div class="text-[11px] opacity-65 font-semibold">Level Belajar</div>
+          <div class="text-base sm:text-xl font-extrabold text-amber-600 mt-0.5" id="home-level">Lv. 1</div>
+        </div>
+        <div class="rounded-2xl bg-white dark:bg-[#16221D] border border-gray-200 dark:border-[#263A32] p-3.5 text-center shadow-xs">
+          <div class="text-[11px] opacity-65 font-semibold">Total XP</div>
+          <div class="text-base sm:text-xl font-extrabold text-[#1B4332] dark:text-emerald-400 mt-0.5" id="home-xp">0 XP</div>
+        </div>
+      </div>
+
+      <!-- Alur Belajar -->
+      <div class="rounded-2xl bg-white dark:bg-[#16221D] border border-gray-200 dark:border-[#263A32] p-4 sm:p-6 shadow-xs space-y-3.5">
+        <h2 class="text-base sm:text-lg font-extrabold">Cara Kerja Nation Study</h2>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div class="p-3.5 rounded-xl bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200/60 dark:border-[#263A32]">
+            <div class="font-bold text-xs sm:text-sm mb-1 text-[#1B4332] dark:text-emerald-400">1. Unggah Multi-Format</div>
+            <p class="text-xs opacity-75 leading-relaxed">Masukkan PDF, Word, Excel, Audio MP3, foto catatan, atau tempel teks ke folder Study.</p>
+          </div>
+          <div class="p-3.5 rounded-xl bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200/60 dark:border-[#263A32]">
+            <div class="font-bold text-xs sm:text-sm mb-1 text-[#2D6A4F] dark:text-emerald-400">2. Diskusi Chat AI</div>
+            <p class="text-xs opacity-75 leading-relaxed">Tanyakan materi yang belum paham atau minta AI membuatkan rangkuman & flashcard otomatis.</p>
+          </div>
+          <div class="p-3.5 rounded-xl bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200/60 dark:border-[#263A32]">
+            <div class="font-bold text-xs sm:text-sm mb-1 text-amber-600">3. Unduh & Sertifikat</div>
+            <p class="text-xs opacity-75 leading-relaxed">Unduh Slide & Infografik (PNG/PDF), kumpulkan XP lewat Check-In, dan cetak Sertifikat Asli.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. BELAJAR (KIRI) -->
+    <section id="belajar-view" class="hidden space-y-4"></section>
+
+    <!-- 3. PROFIL & TANTANGAN (KANAN) -->
+    <section id="profil-view" class="hidden space-y-4">
+      <div class="rounded-2xl bg-white dark:bg-[#16221D] border border-gray-200 dark:border-[#263A32] p-5 shadow-xs">
+        <div class="flex flex-col sm:flex-row items-center sm:items-start gap-4">
+          <div class="text-center">
+            <img id="profile-avatar-img" src="" alt="Foto Profil" class="h-20 w-20 rounded-2xl object-cover border-2 border-[#1B4332] bg-emerald-900/10 mx-auto" />
+            <label for="profile-photo-input" class="mt-2 inline-block text-xs font-bold text-[#2D6A4F] dark:text-emerald-400 hover:underline">
+              ✂️ Ganti & Pangkas Foto
+            </label>
+            <input type="file" id="profile-photo-input" accept="image/*" class="hidden" />
+          </div>
+
+          <div class="flex-1 w-full space-y-3">
+            <div>
+              <label class="block text-[11px] font-bold uppercase tracking-wider opacity-60 mb-1">Nama Pelajar</label>
+              <input type="text" id="profile-name-input" placeholder="Tulis namamu..." class="w-full rounded-xl border border-gray-300 dark:border-[#263A32] bg-transparent px-3.5 py-2 text-sm font-bold" />
+            </div>
+            <div>
+              <label class="block text-[11px] font-bold uppercase tracking-wider opacity-60 mb-1">Bio Singkat</label>
+              <textarea id="profile-bio-input" rows="2" placeholder="Tulis target belajarmu..." class="w-full rounded-xl border border-gray-300 dark:border-[#263A32] bg-transparent px-3.5 py-2 text-sm"></textarea>
+            </div>
+            <div class="flex justify-end">
+              <button type="button" id="save-profile-btn" class="px-4 py-2 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] text-white text-xs font-bold">
+                Simpan Profil
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tantangan -->
+      <div class="rounded-2xl bg-white dark:bg-[#16221D] border border-gray-200 dark:border-[#263A32] p-5 shadow-xs space-y-4">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <h2 class="text-base sm:text-lg font-extrabold">Tantangan Belajar</h2>
+            <p class="text-xs opacity-70">Selesaikan misi harian untuk naik level</p>
+          </div>
+          <span class="px-3 py-1 rounded-full text-xs font-extrabold bg-amber-500/15 text-amber-600" id="profile-streak-badge">
+            🔥 1 Hari Streak
+          </span>
+        </div>
+
+        <div class="p-3.5 rounded-xl bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200/70 dark:border-[#263A32] space-y-2">
+          <div class="flex items-center justify-between text-xs font-bold">
+            <span id="profile-level-title" class="text-[#1B4332] dark:text-emerald-400">Level 1 — Pelajar Pemula</span>
+            <span id="profile-xp-text">0 / 100 XP</span>
+          </div>
+          <div class="w-full h-2.5 rounded-full bg-gray-200 dark:bg-gray-800 overflow-hidden">
+            <div id="profile-xp-bar" class="h-full rounded-full transition-all duration-500" style="width: 0%; background-color: #D97706;"></div>
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <h3 class="text-[11px] font-bold uppercase tracking-wider opacity-65">Misi Harian</h3>
+          <div id="daily-quests-list" class="space-y-2"></div>
+        </div>
+      </div>
+
+      <!-- Wadah Tambahan V.2 Fase 2 (Kalender, Check-In, Misi Pencapaian & Sertifikat Asli) -->
+      <div id="v2-profile-extras" class="space-y-4"></div>
+    </section>
+
+    <!-- 4. HALAMAN BARU V.2: CARA BELAJAR -->
+    <section id="cara-belajar-view" class="hidden space-y-4"></section>
+
+    <!-- 5. HALAMAN BARU V.2: FAQ & CATATAN PENGGUNA -->
+    <section id="faq-view" class="hidden space-y-4"></section>
+
+  </main>
+
+  <!-- NAVIGASI BAWAH & FOOTER FIXED -->
+  <div class="fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-[#16221D]/95 backdrop-blur-md border-t border-gray-200 dark:border-[#263A32] shadow-lg">
+    <nav class="max-w-3xl mx-auto px-6 h-14 grid grid-cols-3 items-center">
+      <button type="button" data-nav-target="belajar" class="nav-btn flex flex-col items-center justify-center gap-0.5 text-gray-500 dark:text-gray-400">
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+        <span class="text-[11px] font-bold">Belajar</span>
+      </button>
+
+      <button type="button" data-nav-target="beranda" class="nav-btn flex flex-col items-center justify-center gap-0.5 text-[#1B4332] dark:text-emerald-400">
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+        <span class="text-[11px] font-bold">Beranda</span>
+      </button>
+
+      <button type="button" data-nav-target="profil" class="nav-btn flex flex-col items-center justify-center gap-0.5 text-gray-500 dark:text-gray-400">
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+        <span class="text-[11px] font-bold">Profil</span>
+      </button>
+    </nav>
+    <footer class="text-center text-[11px] py-1 bg-[#1B4332] text-emerald-100/90 font-medium tracking-wide">
+      @2026study•lancar
+    </footer>
+  </div>
+
+  <!-- MODAL PENGATURAN -->
+  <div id="settings-modal" class="fixed inset-0 z-50 hidden bg-black/60 overflow-y-auto">
+    <div class="min-h-full flex items-center justify-center p-4">
+      <div class="bg-white dark:bg-[#16221D] border border-gray-200 dark:border-[#263A32] rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-4">
+        <div class="flex items-center justify-between border-b border-gray-200 dark:border-[#263A32] pb-3">
+          <h3 class="text-base font-extrabold">Pengaturan Nation Study</h3>
+          <button type="button" id="close-settings-btn" class="text-sm font-bold px-2.5 py-1 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800">✕</button>
+        </div>
+
+        <div class="space-y-3 text-sm">
+          <div>
+            <label class="block text-xs font-bold uppercase tracking-wider opacity-70 mb-1">Mode Mesin AI</label>
+            <select id="ai-mode-select" class="w-full rounded-xl border border-gray-300 dark:border-[#263A32] bg-white dark:bg-[#0D1512] px-3 py-2 text-sm">
+              <option value="sim">Mode Simulasi Cerdas (Gratis Tanpa API Key)</option>
+              <option value="api">Mode API Key (Cloudflare / Gemini)</option>
+            </select>
+          </div>
+
+          <div id="api-key-box" class="hidden space-y-1.5">
+            <label class="block text-xs font-bold uppercase tracking-wider opacity-70">API Key / Token</label>
+            <input type="password" id="gemini-api-input" placeholder="Masukkan token API..." class="w-full rounded-xl border border-gray-300 dark:border-[#263A32] bg-transparent px-3 py-2 text-sm" />
+            <p class="text-[11px] opacity-70">Tersimpan aman hanya di browser perangkatmu.</p>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-between pt-3 border-t border-gray-200 dark:border-[#263A32]">
+          <button type="button" id="reset-all-data-btn" class="text-xs font-bold text-red-600 hover:underline">
+            Reset Semua Data
+          </button>
+          <button type="button" id="save-settings-btn" class="px-4 py-2 rounded-xl bg-[#1B4332] text-white text-xs font-bold">
+            Simpan Pengaturan
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL INPUT SUMBER MATERI MULTI-FORMAT -->
+  <div id="ns-material-modal" class="fixed inset-0 z-50 hidden bg-black/60 overflow-y-auto">
+    <div class="min-h-full flex items-center justify-center p-4" id="ns-material-modal-body"></div>
+  </div>
+
+  <!-- MODAL BACA PENUH SUMBER MATERI -->
+  <div id="ns-reader-modal" class="fixed inset-0 z-50 hidden bg-black/65 overflow-y-auto">
+    <div class="min-h-full flex items-center justify-center p-4" id="ns-reader-modal-body"></div>
+  </div>
+
+  <!-- MODAL PANGKAS FOTO PROFIL (FASE 2) -->
+  <div id="ns-crop-modal" class="fixed inset-0 z-50 hidden bg-black/70 overflow-y-auto">
+    <div class="min-h-full flex items-center justify-center p-4" id="ns-crop-modal-body"></div>
+  </div>
+
+  <!-- LIBRARIES: PDF.js, Tesseract.js, Mammoth (Word .docx), SheetJS (Excel .xlsx), html2canvas, jsPDF -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script>
+    if (window.pdfjsLib) {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    }
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.8.0/mammoth.browser.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
+  <!-- SCRIPTS: V.1 CORE + V.2 FASE 1 + V.2 FASE 2 -->
+  <script src="main.js"></script>
+  <script src="v2-core.js"></script>
+  <script src="v2-profile.js"></script>
+</body>
+</html>
