@@ -124,3 +124,53 @@ html.dark .status-error { color: #F87171; }
   .spinner { animation-duration: 2.4s; }
   .progress-fill { transition: none; }
 }
+/* === TAHAP 3: ANIMASI FLASHCARD & KOMPONEN BELAJAR === */
+.ns-perspective {
+  perspective: 1200px;
+}
+
+.ns-flip-inner {
+  position: relative;
+  width: 100%;
+  min-height: 260px;
+  transition: transform 0.6s cubic-bezier(0.4, 0.2, 0.2, 1);
+  transform-style: preserve-3d;
+}
+
+.ns-flip-inner.is-flipped {
+  transform: rotateY(180deg);
+}
+
+.ns-flip-front,
+.ns-flip-back {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  border-radius: 1rem;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 1.5rem;
+}
+
+.ns-flip-back {
+  transform: rotateY(180deg);
+}
+
+/* Penyesuaian Mode Gelap Otomatis */
+.dark .ns-card-surface,
+[data-theme="dark"] .ns-card-surface {
+  background-color: #16221D !important;
+  border-color: #263A32 !important;
+  color: #E5E7EB !important;
+}
+
+.dark .ns-muted-box,
+[data-theme="dark"] .ns-muted-box {
+  background-color: #0D1512 !important;
+  border-color: #263A32 !important;
+  color: #D1D5DB !important;
+}
