@@ -733,7 +733,6 @@
         const prevUid = localStorage.getItem(ACTIVE_UID_KEY) || "";
         if (prevUid && prevUid !== user.uid) {
           localStorage.removeItem("nationStudy_profile");
-          localStorage.removeItem("nationStudy_folders");
           localStorage.removeItem("nationStudy_peakXp");
           localStorage.removeItem("nationStudy_checkedQuests");
           localStorage.removeItem("nationStudy_authHint");
