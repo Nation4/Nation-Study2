@@ -1,0 +1,2233 @@
+/**
+ * Nation Study V.3.3 — Sistem AI, Jalur 500 Level (VIP 3 & 6 Bulan), Misi Sulit & Pelindung UI Profil/Beranda (v2-ai.js)
+ * - Perbaikan Anti-Hilang: Photo Profil, Nama, Bio Singkat, & Bagian Cara Kerja Nation Study tetap utuh
+ * - Kurva XP Progresif 1–500 Level (Lv. 250 = VIP 3 Bulan, Lv. 500 = VIP 6 Bulan)
+ * - Daily Cap XP (450/hari) & Koin (150/hari) + Penyeimbang Hadiah & Harga Toko VIP
+ * - Misi Harian Tingkat Lanjut (Hard Mode) dengan Pelacak Aktivitas Otomatis
+ */
+
+(function () {
+  const FOLDERS_KEY = "nationStudy_folders";
+  const FOLDERS_BACKUP_KEY = "nationStudy_folders_backup";
+  const PROFILE_KEY = "nationStudy_profile";
+  const CLAIMS_BACKUP_KEY = "nationStudy_claimedLevels_backup";
+  const DAILY_CAP_KEY = "nationStudy_dailyEarnCap";
+  const HARD_MISSIONS_KEY = "nationStudy_hardMissions";
+  const CF_KEY = "nationStudy_cfSettings";
+  const QUOTA_KEY = "nationStudy_aiQuota";
+  const QUOTA_SCHEMA_VER = "3.3";
+
+  const MAX_LEVEL = 500;
+  const DAILY_XP_CAP = 450;
+  const DAILY_COIN_CAP = 150;
+
+  const MODEL_8B_ACTIVE = "@cf/meta/llama-3.1-8b-instruct-fp8";
+  const MODEL_70B_ACTIVE = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+
+  const aiState = {
+    busy: false,
+    waitTimerId: null,
+    waitSeconds: 0,
+    lastAudioFile: null,
+  };
+
+  function esc(str) {
+    if (str === null || str === undefined) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function getTodayISO() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  function toast(msg) {
+    let el = document.getElementById("ns-v2-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "ns-v2-toast";
+      el.className = "fixed top-20 right-4 z-[10000] px-4 py-2.5 rounded-xl shadow-lg text-xs sm:text-sm font-bold text-white transition-opacity duration-300";
+      el.style.backgroundColor = "#1B4332";
+      el.style.borderLeft = "4px solid #D97706";
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.style.opacity = "1";
+    clearTimeout(el._t);
+    el._t = setTimeout(() => { el.style.opacity = "0"; }, 3600);
+  }
+
+  // Helper penyisipan DOM presisi: HANYA mengganti judul target & item setelahnya,
+  // TIDAK PERNAH menghapus elemen di atasnya (Foto Profil, Nama, Bio) atau bagian lain (Cara Kerja).
+  function mountSurgicalSection(headingRegex, rootId, htmlContent, stopSiblingRegex) {
+    const candidates = document.querySelectorAll("h1, h2, h3, h4, div, p, span");
+    let headingEl = null;
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
+      if (el.closest(`#${rootId}`)) continue;
+      const txt = (el.textContent || "").trim();
+      if (el.children.length <= 2 && txt.length <= 70 && headingRegex.test(txt)) {
+        headingEl = el;
+        break;
+      }
+    }
+    if (!headingEl || !headingEl.parentNode) return false;
+
+    const parent = headingEl.parentNode;
+    let root = parent.querySelector(`#${rootId}`);
+    if (!root) {
+      root = document.createElement("div");
+      root.id = rootId;
+      parent.insertBefore(root, headingEl);
+    }
+    root.innerHTML = htmlContent;
+
+    let curr = headingEl;
+    while (curr) {
+      const next = curr.nextElementSibling;
+      if (curr.id !== rootId) {
+        const txt = (curr.textContent || "").trim();
+        const isHeadingTag = /^H[1-4]$/.test(curr.tagName);
+        if (curr !== headingEl && (isHeadingTag || (stopSiblingRegex && stopSiblingRegex.test(txt)))) {
+          break;
+        }
+        curr.style.display = "none";
+      }
+      curr = next;
+    }
+    return true;
+  }
+
+  // =========================================================================
+  // 0. SISTEM KURVA XP PROGRESIF (1–500 LEVEL) & PENYEIMBANG EKONOMI
+  // =========================================================================
+  function getXpNeededForNextLevel(level) {
+    const lvl = Math.max(1, Math.min(MAX_LEVEL, Number(level) || 1));
+    return Math.round(120 + lvl * 1.2);
+  }
+
+  function computeLevelStateFromXP(totalXp) {
+    let remaining = Math.max(0, Math.floor(Number(totalXp) || 0));
+    let level = 1;
+    while (level < MAX_LEVEL) {
+      const needed = getXpNeededForNextLevel(level);
+      if (remaining >= needed) {
+        remaining -= needed;
+        level += 1;
+      } else {
+        break;
+      }
+    }
+    const nextLevelXp = level >= MAX_LEVEL ? getXpNeededForNextLevel(MAX_LEVEL) : getXpNeededForNextLevel(level);
+    const pct = level >= MAX_LEVEL ? 100 : Math.min(100, Math.round((remaining / nextLevelXp) * 100));
+    return { level, currentLevelXp: remaining, nextLevelXp, pct };
+  }
+
+  function getDailyEarnState() {
+    const today = getTodayISO();
+    try {
+      const raw = JSON.parse(localStorage.getItem(DAILY_CAP_KEY) || "{}");
+      if (raw.date === today) {
+        return {
+          date: today,
+          xp: Number(raw.xp) || 0,
+          coins: Number(raw.coins) || 0,
+          quizRewards: Number(raw.quizRewards) || 0,
+          toolRewards: Number(raw.toolRewards) || 0,
+          chatRewards: Number(raw.chatRewards) || 0,
+        };
+      }
+    } catch (_) {}
+    return { date: today, xp: 0, coins: 0, quizRewards: 0, toolRewards: 0, chatRewards: 0 };
+  }
+
+  function saveDailyEarnState(state, origSetFn) {
+    const setter = origSetFn || localStorage.setItem.bind(localStorage);
+    try {
+      setter(DAILY_CAP_KEY, JSON.stringify(state));
+    } catch (_) {}
+  }
+
+  function extendVipDays(daysToAdd, origSetFn) {
+    try {
+      const p = JSON.parse(localStorage.getItem(PROFILE_KEY) || "{}");
+      const now = Date.now();
+      const currentExpiry = p.vipUntil ? new Date(p.vipUntil).getTime() : 0;
+      const baseTime = currentExpiry > now ? currentExpiry : now;
+      p.vipUntil = new Date(baseTime + daysToAdd * 24 * 60 * 60 * 1000).toISOString();
+      const setter = origSetFn || localStorage.setItem.bind(localStorage);
+      setter(PROFILE_KEY, JSON.stringify(p));
+    } catch (_) {}
+  }
+
+  function getLevelRewardDefinition(lvl) {
+    if (lvl === 500) {
+      return {
+        isMega: true,
+        badge: "👑 HADIAH PUNCAK Lv.500: Scholar VIP 6 Bulan (180 Hari) + 20.000 Koin",
+        desc: "Gelar Grandmaster Nation Study + Akses AI 70B VIP selama 6 Bulan penuh!",
+        coins: 20000,
+        vipDays: 180,
+        shields: 5,
+        title: "Grandmaster Nation Study",
+      };
+    }
+    if (lvl === 250) {
+      return {
+        isMega: true,
+        badge: "🏆 HADIAH MEGA Lv.250: Scholar VIP 3 Bulan (90 Hari) + 8.000 Koin",
+        desc: "Gelar Mahaguru Belajar + Akses AI 70B VIP selama 3 Bulan penuh!",
+        coins: 8000,
+        vipDays: 90,
+        shields: 3,
+        title: "Mahaguru Belajar",
+      };
+    }
+    const milestones = {
+      10: { badge: "🎖️ Milestone Lv.10: Pelajar Pemula + 300 Koin", desc: "Langkah awal konsistensi belajar + 1x Perisai Streak", coins: 300, shields: 1, title: "Pelajar Pemula" },
+      25: { badge: "🎖️ Milestone Lv.25: Pelajar Tekun + 650 Koin", desc: "Penghargaan ketekunan belajar + 1x Perisai Streak", coins: 650, shields: 1, title: "Pelajar Tekun" },
+      50: { badge: "🏅 Milestone Lv.50: Ahli Rangkuman + 1.200 Koin", desc: "Penguasaan catatan & rangkuman + 1x Perisai Streak", coins: 1200, shields: 1, title: "Ahli Rangkuman" },
+      100: { badge: "🌟 HADIAH BESAR Lv.100: Cendekiawan Muda + 2.500 Koin", desc: "Gelar Cendekiawan Muda + 2x Perisai Streak", coins: 2500, shields: 2, title: "Cendekiawan Muda" },
+      150: { badge: "🧠 Milestone Lv.150: Pemikir Kritis + 3.500 Koin", desc: "Gelar analis tingkat lanjut + 2x Perisai Streak", coins: 3500, shields: 2, title: "Pemikir Kritis" },
+      200: { badge: "🔥 Milestone Lv.200: Master Analis + 5.000 Koin", desc: "Persiapan menuju VIP 3 Bulan + 2x Perisai Streak", coins: 5000, shields: 2, title: "Master Analis" },
+      300: { badge: "💎 Milestone Lv.300: Profesor Muda + 7.500 Koin", desc: "Dedikasi belajar luar biasa + 3x Perisai Streak", coins: 7500, shields: 3, title: "Profesor Muda" },
+      400: { badge: "⚡ Milestone Lv.400: Legenda Akademik + 11.000 Koin", desc: "Selangkah lagi menuju VIP 6 Bulan + 3x Perisai Streak", coins: 11000, shields: 3, title: "Legenda Akademik" },
+    };
+    if (milestones[lvl]) {
+      return { isMega: true, vipDays: 0, ...milestones[lvl] };
+    }
+
+    const baseCoins = Math.min(250, 45 + Math.floor(lvl * 0.45));
+    if (lvl % 10 === 0) {
+      return {
+        isMega: false,
+        badge: `1x Perisai Streak 🛡️ + ${baseCoins} Koin`,
+        desc: `Perlindungan streak & tabungan koin Level ${lvl}`,
+        coins: baseCoins,
+        vipDays: 0,
+        shields: 1,
+        title: "",
+      };
+    }
+    return {
+      isMega: false,
+      badge: `+${baseCoins} Koin Study`,
+      desc: `Hadiah kenaikan Level ${lvl} untuk ditukar di Toko Hadiah`,
+      coins: baseCoins,
+      vipDays: 0,
+      shields: 0,
+      title: "",
+    };
+  }
+
+  // =========================================================================
+  // 0A. PELINDUNG KLAIM LEVEL & UI JALUR 500 LEVEL (SIBLING-SAFE)
+  // =========================================================================
+  (function installLevelAndProgressionSystem() {
+    const CLAIM_FIELDS = [
+      "claimedLevels",
+      "claimedRewards",
+      "levelClaims",
+      "claimedLevelRewards",
+      "rewardsClaimed",
+    ];
+    let roadmapPage = null;
+    let lastRoadmapSig = "";
+
+    function getBackupClaimedSet() {
+      try {
+        const arr = JSON.parse(localStorage.getItem(CLAIMS_BACKUP_KEY) || "[]");
+        return new Set(Array.isArray(arr) ? arr.map(Number).filter(n => n > 0) : []);
+      } catch (_) {
+        return new Set();
+      }
+    }
+
+    function saveBackupClaimedSet(set, origSetFn) {
+      const sorted = Array.from(set).filter(n => n > 0).sort((a, b) => a - b);
+      const setter = origSetFn || localStorage.setItem.bind(localStorage);
+      try {
+        setter(CLAIMS_BACKUP_KEY, JSON.stringify(sorted));
+      } catch (_) {}
+      return sorted;
+    }
+
+    // Pertahankan seluruh data profil (foto, nama, bio, streak, dll.) tanpa menghapus satu pun
+    function normalizeProfileObj(profileObj, origSetFn) {
+      if (!profileObj || typeof profileObj !== "object") return profileObj;
+      const set = getBackupClaimedSet();
+
+      CLAIM_FIELDS.forEach(field => {
+        if (Array.isArray(profileObj[field])) {
+          profileObj[field].forEach(lvl => {
+            const n = Number(lvl);
+            if (n > 0) set.add(n);
+          });
+        }
+      });
+
+      const mergedArr = saveBackupClaimedSet(set, origSetFn);
+      if (mergedArr.length > 0) {
+        profileObj.claimedLevels = mergedArr;
+        CLAIM_FIELDS.forEach(field => {
+          if (Array.isArray(profileObj[field])) {
+            profileObj[field] = mergedArr;
+          }
+        });
+      }
+
+      const xp = Math.max(0, Math.floor(Number(profileObj.xp) || 0));
+      const state = computeLevelStateFromXP(xp);
+      profileObj.xp = xp;
+      profileObj.level = state.level;
+
+      return profileObj;
+    }
+
+    try {
+      const rawP = localStorage.getItem(PROFILE_KEY);
+      if (rawP) {
+        const parsed = JSON.parse(rawP);
+        if (!localStorage.getItem("ns_v32_economy_rebalanced")) {
+          if (parsed.vipUntil && !localStorage.getItem("ns_v32_vip_from_milestone")) {
+            delete parsed.vipUntil;
+          }
+          localStorage.setItem("ns_v32_economy_rebalanced", "1");
+        }
+        const healed = normalizeProfileObj(parsed);
+        localStorage.setItem(PROFILE_KEY, JSON.stringify(healed));
+      }
+    } catch (_) {}
+
+    const origSetItem = localStorage.setItem.bind(localStorage);
+    localStorage.setItem = function (key, value) {
+      if (key === PROFILE_KEY) {
+        try {
+          const parsed = JSON.parse(value || "{}");
+          const healed = normalizeProfileObj(parsed, origSetItem);
+          return origSetItem(key, JSON.stringify(healed));
+        } catch (_) {}
+      }
+      if (/claim/i.test(key) && key !== CLAIMS_BACKUP_KEY) {
+        try {
+          const arr = JSON.parse(value || "[]");
+          if (Array.isArray(arr)) {
+            const set = getBackupClaimedSet();
+            arr.forEach(n => { if (Number(n) > 0) set.add(Number(n)); });
+            const merged = saveBackupClaimedSet(set, origSetItem);
+            return origSetItem(key, JSON.stringify(merged));
+          }
+        } catch (_) {}
+      }
+      return origSetItem(key, value);
+    };
+
+    const hookRewards = setInterval(() => {
+      if (window.NationStudyRewards && typeof window.NationStudyRewards.addRewards === "function" && !window.NationStudyRewards.__nsBalanced) {
+        const origAdd = window.NationStudyRewards.addRewards.bind(window.NationStudyRewards);
+        window.NationStudyRewards.addRewards = function (rawXp, rawCoins, reason) {
+          const cap = getDailyEarnState();
+          const remXp = Math.max(0, DAILY_XP_CAP - cap.xp);
+          const remCoins = Math.max(0, DAILY_COIN_CAP - cap.coins);
+
+          const scaledXp = Math.min(remXp, Math.max(1, Math.round((Number(rawXp) || 0) * 0.45)));
+          const scaledCoins = Math.min(remCoins, Math.max(0, Math.round((Number(rawCoins) || 0) * 0.4)));
+
+          if (scaledXp <= 0 && scaledCoins <= 0) {
+            toast(`⏳ Batas harian tercapai (${DAILY_XP_CAP} XP & ${DAILY_COIN_CAP} Koin/hari). Lanjutkan lagi besok!`);
+            return;
+          }
+
+          cap.xp += scaledXp;
+          cap.coins += scaledCoins;
+          saveDailyEarnState(cap, origSetItem);
+
+          const res = origAdd(scaledXp, scaledCoins, reason);
+          try {
+            const p = JSON.parse(localStorage.getItem(PROFILE_KEY) || "{}");
+            origSetItem(PROFILE_KEY, JSON.stringify(normalizeProfileObj(p, origSetItem)));
+          } catch (_) {}
+          updateTopStatsUI();
+          return res;
+        };
+        window.NationStudyRewards.__nsBalanced = true;
+        clearInterval(hookRewards);
+      }
+    }, 250);
+
+    function updateTopStatsUI() {
+      try {
+        const p = JSON.parse(localStorage.getItem(PROFILE_KEY) || "{}");
+        const st = computeLevelStateFromXP(p.xp || 0);
+        const hx = document.getElementById("home-xp");
+        const hl = document.getElementById("home-level");
+        if (hx) hx.textContent = `${p.xp || 0} XP`;
+        if (hl) hl.textContent = `Lv. ${st.level}`;
+      } catch (_) {}
+    }
+
+    function claimLevelReward500(lvl) {
+      const p = JSON.parse(localStorage.getItem(PROFILE_KEY) || "{}");
+      const st = computeLevelStateFromXP(p.xp || 0);
+      if (lvl > st.level) {
+        toast(`🔒 Capai Level ${lvl} terlebih dahulu untuk membuka hadiah ini!`);
+        return;
+      }
+      const claimedSet = getBackupClaimedSet();
+      if (claimedSet.has(lvl)) return;
+
+      const def = getLevelRewardDefinition(lvl);
+      claimedSet.add(lvl);
+      const mergedArr = saveBackupClaimedSet(claimedSet, origSetItem);
+
+      p.claimedLevels = mergedArr;
+      p.coins = (Number(p.coins) || 0) + def.coins;
+      if (def.shields > 0) {
+        p.streakShields = (Number(p.streakShields) || 0) + def.shields;
+      }
+      if (def.title) {
+        p.title = def.title;
+      }
+      origSetItem(PROFILE_KEY, JSON.stringify(normalizeProfileObj(p, origSetItem)));
+
+      if (def.vipDays > 0) {
+        localStorage.setItem("ns_v32_vip_from_milestone", "1");
+        extendVipDays(def.vipDays, origSetItem);
+        toast(`🎉 SELAMAT! Hadiah Lv.${lvl} diklaim: Scholar VIP ${def.vipDays} Hari + ${def.coins.toLocaleString("id-ID")} Koin!`);
+      } else {
+        toast(`🎁 Hadiah Lv.${lvl} diklaim: +${def.coins.toLocaleString("id-ID")} Koin${def.shields ? ` & +${def.shields} Perisai Streak` : ""}!`);
+      }
+
+      lastRoadmapSig = "";
+      render500LevelRoadmap();
+    }
+
+    function render500LevelRoadmap() {
+      const p = JSON.parse(localStorage.getItem(PROFILE_KEY) || "{}");
+      const st = computeLevelStateFromXP(p.xp || 0);
+      const claimedSet = getBackupClaimedSet();
+      const totalPages = Math.ceil(MAX_LEVEL / 5);
+
+      if (roadmapPage === null) {
+        let targetLvl = st.level;
+        for (let l = 1; l <= st.level; l++) {
+          if (!claimedSet.has(l)) {
+            targetLvl = l;
+            break;
+          }
+        }
+        roadmapPage = Math.max(1, Math.min(totalPages, Math.ceil(targetLvl / 5)));
+      }
+
+      const existingRoot = document.getElementById("ns-500-roadmap-root");
+      const sig = `${st.level}|${st.currentLevelXp}|${roadmapPage}|${claimedSet.size}`;
+      if (sig === lastRoadmapSig && existingRoot) return;
+
+      const startLvl = (roadmapPage - 1) * 5 + 1;
+      const endLvl = Math.min(MAX_LEVEL, startLvl + 4);
+      let cardsHtml = "";
+
+      for (let lvl = startLvl; lvl <= endLvl; lvl++) {
+        const def = getLevelRewardDefinition(lvl);
+        const isClaimed = claimedSet.has(lvl);
+        const isUnlocked = st.level >= lvl;
+
+        let actionHtml = "";
+        if (isClaimed) {
+          actionHtml = `<button type="button" disabled class="px-3.5 py-1.5 rounded-xl bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 text-xs font-extrabold cursor-default shrink-0">✓ Diklaim</button>`;
+        } else if (isUnlocked) {
+          actionHtml = `<button type="button" data-claim-lvl500="${lvl}" class="px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold shadow-xs shrink-0">Klaim Hadiah</button>`;
+        } else {
+          actionHtml = `<span class="px-3 py-1.5 rounded-xl bg-gray-100 dark:bg-[#16221D] text-gray-500 dark:text-gray-400 text-[11px] font-bold shrink-0">🔒 Lv.${lvl}</span>`;
+        }
+
+        const cardStyle = def.isMega
+          ? "bg-amber-50/90 dark:bg-amber-950/25 border-amber-300 dark:border-amber-700/60"
+          : "bg-white dark:bg-[#0D1512] border-gray-200 dark:border-[#263A32]";
+
+        cardsHtml += `
+          <div class="p-3.5 rounded-2xl border ${cardStyle} flex items-center justify-between gap-3">
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="px-2 py-0.5 rounded-md text-[11px] font-extrabold ${def.isMega ? "bg-amber-500 text-white" : "bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300"}">Lv. ${lvl}</span>
+                <span class="text-xs sm:text-sm font-extrabold leading-snug">${esc(def.badge)}</span>
+              </div>
+              <p class="text-[11px] opacity-75 leading-snug">${esc(def.desc)}</p>
+            </div>
+            ${actionHtml}
+          </div>
+        `;
+      }
+
+      const html = `
+        <div class="space-y-3 mb-4">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 class="text-sm sm:text-base font-extrabold flex items-center gap-1.5">🏆 Jalur 500 Level & Hadiah Besar</h3>
+              <p class="text-[11px] opacity-75 font-semibold">Levelmu: <strong>Lv. ${st.level}/500</strong> • Lv. 250 = <strong>VIP 3 Bulan</strong> • Lv. 500 = <strong>VIP 6 Bulan</strong></p>
+            </div>
+            <span class="px-2.5 py-1 rounded-full bg-[#1B4332] text-white text-[11px] font-extrabold">
+              ${st.currentLevelXp} / ${st.nextLevelXp} XP
+            </span>
+          </div>
+
+          <div class="w-full h-2 rounded-full bg-gray-200 dark:bg-[#1E2E27] overflow-hidden">
+            <div class="h-full bg-amber-500 transition-all duration-300" style="width:${st.pct}%"></div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" id="ns-rm-prev" class="px-2.5 py-1 rounded-lg border border-gray-300 dark:border-[#263A32] text-xs font-bold">←</button>
+            <span class="px-2.5 py-1 rounded-lg bg-[#F4F7F4] dark:bg-[#0D1512] text-xs font-extrabold">Hal. ${roadmapPage}/${totalPages}</span>
+            <button type="button" id="ns-rm-next" class="px-2.5 py-1 rounded-lg border border-gray-300 dark:border-[#263A32] text-xs font-bold">→</button>
+            <button type="button" data-jump-lvl="${st.level}" class="px-2.5 py-1 rounded-lg bg-[#1B4332] text-white text-[11px] font-bold">📍 Lv.${st.level}</button>
+            <button type="button" data-jump-lvl="250" class="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 text-[11px] font-extrabold">Lv.250 (VIP 3 Bln)</button>
+            <button type="button" data-jump-lvl="500" class="px-2.5 py-1 rounded-lg bg-amber-500 text-white text-[11px] font-extrabold">Lv.500 (VIP 6 Bln) ⏭️</button>
+          </div>
+
+          <div class="space-y-2.5">
+            ${cardsHtml}
+          </div>
+        </div>
+      `;
+
+      const mounted = mountSurgicalSection(
+        /Jalur\s+(?:100|500)\s+Level/i,
+        "ns-500-roadmap-root",
+        html,
+        /Cara\s+Kerja|Mulai\s+Belajar|Study\s+Streak/i
+      );
+      if (mounted) {
+        lastRoadmapSig = sig;
+      }
+    }
+
+    function rebalanceVipShopUI() {
+      const btns = document.querySelectorAll("button");
+      for (let i = 0; i < btns.length; i++) {
+        const b = btns[i];
+        const txt = b.textContent || "";
+        if (/VIP/i.test(txt) && /Koin/i.test(txt)) {
+          b.textContent = txt
+            .replace(/300\s*Koin/gi, "3.000 Koin")
+            .replace(/600\s*Koin/gi, "6.500 Koin")
+            .replace(/1\.?500\s*Koin/gi, "15.000 Koin")
+            .replace(/2\.?000\s*Koin/gi, "25.000 Koin")
+            .replace(/2\.?500\s*Koin/gi, "25.000 Koin");
+        }
+      }
+    }
+
+    document.addEventListener("click", function (e) {
+      const claimBtn = e.target.closest("[data-claim-lvl500]");
+      if (claimBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        claimLevelReward500(Number(claimBtn.getAttribute("data-claim-lvl500")));
+        return;
+      }
+      if (e.target.closest("#ns-rm-prev")) {
+        roadmapPage = Math.max(1, (roadmapPage || 1) - 1);
+        render500LevelRoadmap();
+        return;
+      }
+      if (e.target.closest("#ns-rm-next")) {
+        roadmapPage = Math.min(Math.ceil(MAX_LEVEL / 5), (roadmapPage || 1) + 1);
+        render500LevelRoadmap();
+        return;
+      }
+      const jumpBtn = e.target.closest("[data-jump-lvl]");
+      if (jumpBtn) {
+        const target = Number(jumpBtn.getAttribute("data-jump-lvl")) || 1;
+        roadmapPage = Math.max(1, Math.min(Math.ceil(MAX_LEVEL / 5), Math.ceil(target / 5)));
+        render500LevelRoadmap();
+      }
+    });
+
+    window.addEventListener("DOMContentLoaded", () => {
+      updateTopStatsUI();
+      render500LevelRoadmap();
+      rebalanceVipShopUI();
+      if (document.body) {
+        let timer = null;
+        const obs = new MutationObserver(() => {
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            updateTopStatsUI();
+            render500LevelRoadmap();
+            rebalanceVipShopUI();
+          }, 90);
+        });
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
+    });
+  })();
+
+  // =========================================================================
+  // 0B. MISI HARIAN TINGKAT LANJUT (HARD MODE) — SIBLING-SAFE (FOTO & BIO AMAN)
+  // =========================================================================
+  (function installHardDailyMissions() {
+    const MISSION_DEFS = [
+      { id: "quiz_15", title: "🎯 Maraton Kuis Akurat", desc: "Selesaikan & jawab 15 soal kuis latihan hari ini", target: 15, xp: 55, coins: 18 },
+      { id: "fc_25", title: "🗂️ Hafalan Kilat 25 Kartu", desc: "Pelajari dan balik minimal 25 kartu flashcard", target: 25, xp: 45, coins: 15 },
+      { id: "pomo_2", title: "🍅 Fokus Mendalam 50 Menit", desc: "Selesaikan minimal 2 sesi timer fokus Pomodoro", target: 2, xp: 75, coins: 25 },
+      { id: "tool_2", title: "📚 Produksi 2 Materi AI", desc: "Buat minimal 2 rangkuman/kuis/flashcard dari sumber PDF", target: 2, xp: 45, coins: 15 },
+      { id: "chat_8", title: "💬 Diskusi Kritis Tutor AI", desc: "Ajukan 8 pertanyaan mendalam ke Tutor AI hari ini", target: 8, xp: 40, coins: 12 },
+    ];
+
+    function getMissionState() {
+      const today = getTodayISO();
+      try {
+        const raw = JSON.parse(localStorage.getItem(HARD_MISSIONS_KEY) || "{}");
+        if (raw.date === today) {
+          return {
+            date: today,
+            progress: raw.progress || {},
+            claimed: raw.claimed || {},
+          };
+        }
+      } catch (_) {}
+      return { date: today, progress: {}, claimed: {} };
+    }
+
+    function saveMissionState(st) {
+      try {
+        localStorage.setItem(HARD_MISSIONS_KEY, JSON.stringify(st));
+      } catch (_) {}
+    }
+
+    function incrementMission(id, amount = 1) {
+      const st = getMissionState();
+      st.progress[id] = (Number(st.progress[id]) || 0) + amount;
+      saveMissionState(st);
+      renderHardMissionsUI();
+    }
+
+    window.__NS_INC_MISSION__ = incrementMission;
+
+    let lastMissionSig = "";
+    function renderHardMissionsUI() {
+      const st = getMissionState();
+      const cap = getDailyEarnState();
+      const existingRoot = document.getElementById("ns-hard-missions-root");
+      const sig = JSON.stringify({ st, xp: cap.xp, coins: cap.coins });
+      if (sig === lastMissionSig && existingRoot) return;
+
+      const rowsHtml = MISSION_DEFS.map(m => {
+        const cur = Math.min(m.target, Number(st.progress[m.id]) || 0);
+        const pct = Math.round((cur / m.target) * 100);
+        const isDone = cur >= m.target;
+        const isClaimed = Boolean(st.claimed[m.id]);
+
+        let btnHtml = "";
+        if (isClaimed) {
+          btnHtml = `<span class="px-3 py-1 rounded-xl bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-extrabold shrink-0">✓ Selesai</span>`;
+        } else if (isDone) {
+          btnHtml = `<button type="button" data-claim-hard-mission="${m.id}" class="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-extrabold shadow-xs shrink-0">Klaim +${m.xp} XP</button>`;
+        } else {
+          btnHtml = `<span class="px-2.5 py-1 rounded-xl bg-gray-100 dark:bg-[#16221D] text-[11px] font-extrabold opacity-80 shrink-0">${cur}/${m.target}</span>`;
+        }
+
+        return `
+          <div class="p-3 rounded-xl bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200/80 dark:border-[#263A32] space-y-2">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0">
+                <div class="text-xs font-extrabold">${esc(m.title)}</div>
+                <div class="text-[11px] opacity-75">${esc(m.desc)}</div>
+                <div class="text-[10px] font-bold text-amber-600 dark:text-amber-400 mt-0.5">Hadiah: +${m.xp} XP & +${m.coins} Koin</div>
+              </div>
+              ${btnHtml}
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-gray-200 dark:bg-[#1E2E27] overflow-hidden">
+              <div class="h-full bg-[#1B4332] dark:bg-emerald-500 transition-all" style="width:${pct}%"></div>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      const html = `
+        <div class="space-y-2.5 my-3">
+          <div class="flex flex-wrap items-center justify-between gap-1">
+            <div>
+              <h3 class="text-sm font-extrabold">🔥 Misi Harian Tantangan (Hard Mode)</h3>
+              <p class="text-[11px] opacity-70">Limit Harian: ${cap.xp}/${DAILY_XP_CAP} XP • ${cap.coins}/${DAILY_COIN_CAP} Koin</p>
+            </div>
+          </div>
+          <div class="space-y-2">${rowsHtml}</div>
+        </div>
+      `;
+
+      const mounted = mountSurgicalSection(
+        /Misi\s+Harian/i,
+        "ns-hard-missions-root",
+        html,
+        /Toko\s+Penukaran|Toko\s+Koin|Sertifikat|Lencana|Badge/i
+      );
+      if (mounted) {
+        lastMissionSig = sig;
+      }
+    }
+
+    document.addEventListener("click", function (e) {
+      const claimM = e.target.closest("[data-claim-hard-mission]");
+      if (claimM) {
+        const mId = claimM.getAttribute("data-claim-hard-mission");
+        const def = MISSION_DEFS.find(x => x.id === mId);
+        const st = getMissionState();
+        if (!def || st.claimed[mId] || (Number(st.progress[mId]) || 0) < def.target) return;
+
+        st.claimed[mId] = true;
+        saveMissionState(st);
+
+        const cap = getDailyEarnState();
+        const addXp = Math.min(Math.max(0, DAILY_XP_CAP - cap.xp), def.xp);
+        const addCoins = Math.min(Math.max(0, DAILY_COIN_CAP - cap.coins), def.coins);
+        cap.xp += addXp;
+        cap.coins += addCoins;
+        saveDailyEarnState(cap);
+
+        try {
+          const p = JSON.parse(localStorage.getItem(PROFILE_KEY) || "{}");
+          p.xp = (Number(p.xp) || 0) + addXp;
+          p.coins = (Number(p.coins) || 0) + addCoins;
+          localStorage.setItem(PROFILE_KEY, JSON.stringify(p));
+        } catch (_) {}
+
+        toast(`🏆 Misi Selesai! +${addXp} XP & +${addCoins} Koin Study`);
+        lastMissionSig = "";
+        renderHardMissionsUI();
+        return;
+      }
+
+      const btn = e.target.closest("button, [role='button'], div.cursor-pointer");
+      if (btn) {
+        const txt = (btn.textContent || "").trim();
+        if (/^[A-D]\.\s+/.test(txt)) {
+          incrementMission("quiz_15", 1);
+        } else if (/Ketuk kartu untuk|Berikutnya\s*▶/i.test(txt)) {
+          incrementMission("fc_25", 1);
+        }
+      }
+    });
+
+    window.addEventListener("DOMContentLoaded", () => {
+      renderHardMissionsUI();
+      if (document.body) {
+        let mTimer = null;
+        const mObs = new MutationObserver(() => {
+          clearTimeout(mTimer);
+          mTimer = setTimeout(renderHardMissionsUI, 120);
+        });
+        mObs.observe(document.body, { childList: true, subtree: true });
+      }
+    });
+  })();
+
+  // =========================================================================
+  // 0C. PENGUNCI TAMPILAN WORKSPACE (ANTI TERPENTAL KE RUANG BELAJAR SAAT KUIS)
+  // =========================================================================
+  (function installQuizWorkspaceStayGuard() {
+    window.__NS_STAY_WS_UNTIL__ = 0;
+    window.__NS_LOCKED_FOLDER_ID__ = null;
+    window.__NS_LOCKED_FOLDER_NAME__ = "";
+    window.__NS_LOCKED_TAB__ = "quiz";
+    let isRestoring = false;
+
+    function isFolderWorkspaceCurrentlyOpen() {
+      const buttons = document.querySelectorAll("button");
+      for (let i = 0; i < buttons.length; i++) {
+        const b = buttons[i];
+        if (b.offsetParent !== null && /Daftar Folder/i.test(b.textContent || "")) {
+          return true;
+        }
+      }
+      return Boolean(document.querySelector("[data-ws-tab]"));
+    }
+
+    function detectCurrentActiveTab() {
+      const tabBtns = document.querySelectorAll("[data-ws-tab]");
+      for (let i = 0; i < tabBtns.length; i++) {
+        const btn = tabBtns[i];
+        const cls = btn.className || "";
+        if (cls.includes("1B4332") || cls.includes("text-white") || cls.includes("active") || btn.getAttribute("aria-selected") === "true") {
+          return btn.getAttribute("data-ws-tab") || "quiz";
+        }
+      }
+      const bodyText = document.body?.innerText || "";
+      if (bodyText.includes("Kuis Latihan")) return "quiz";
+      if (bodyText.includes("Flashcard Hafalan")) return "flashcards";
+      if (bodyText.includes("Poster Infografik")) return "infographic";
+      if (bodyText.includes("Rangkuman Materi")) return "summary";
+      return "quiz";
+    }
+
+    function lockCurrentWorkspace(explicitTab) {
+      const folder = getActiveFolder();
+      if (!folder?.id) return;
+      window.__NS_LOCKED_FOLDER_ID__ = String(folder.id);
+      window.__NS_LOCKED_FOLDER_NAME__ = String(folder.name || "").trim();
+      window.__NS_LOCKED_TAB__ = explicitTab || detectCurrentActiveTab();
+      window.__NS_STAY_WS_UNTIL__ = Date.now() + 2800;
+    }
+
+    function clickTabButtonInDom(tabName) {
+      const byAttr = document.querySelector(`[data-ws-tab="${tabName}"]`);
+      if (byAttr) {
+        byAttr.click();
+        return;
+      }
+      const labelMap = {
+        chat: /Chat AI/i,
+        summary: /Rangkuman/i,
+        slides: /Slide/i,
+        infographic: /Infografik/i,
+        flashcards: /Flashcard/i,
+        quiz: /Kuis/i,
+      };
+      const pattern = labelMap[tabName];
+      if (!pattern) return;
+      const btns = document.querySelectorAll("button");
+      for (let i = 0; i < btns.length; i++) {
+        const b = btns[i];
+        if (b.offsetParent !== null && pattern.test(b.textContent || "") && (b.textContent || "").trim().length < 22) {
+          b.click();
+          break;
+        }
+      }
+    }
+
+    function reopenFolderAndTab() {
+      if (isRestoring) return;
+      if (Date.now() > (window.__NS_STAY_WS_UNTIL__ || 0)) return;
+      if (isFolderWorkspaceCurrentlyOpen()) return;
+
+      const folderId = window.__NS_LOCKED_FOLDER_ID__;
+      const folderName = window.__NS_LOCKED_FOLDER_NAME__;
+      const tabName = window.__NS_LOCKED_TAB__ || "quiz";
+      if (!folderId) return;
+
+      isRestoring = true;
+      try {
+        let opened = false;
+
+        if (window.NS_V2) {
+          if (typeof window.NS_V2.openFolder === "function") {
+            window.NS_V2.openFolder(folderId);
+            opened = true;
+          } else if (typeof window.NS_V2.openWorkspace === "function") {
+            window.NS_V2.openWorkspace(folderId);
+            opened = true;
+          } else if (typeof window.NS_V2.selectFolder === "function") {
+            window.NS_V2.selectFolder(folderId);
+            opened = true;
+          }
+        }
+
+        if (!opened) {
+          const directBtn = document.querySelector(`[data-open-folder="${folderId}"], [data-folder-id="${folderId}"]`);
+          if (directBtn) {
+            directBtn.click();
+            opened = true;
+          } else {
+            const allBtns = Array.from(document.querySelectorAll("button"));
+            const openBtns = allBtns.filter(b => b.offsetParent !== null && /Buka Folder/i.test(b.textContent || ""));
+            if (openBtns.length === 1) {
+              openBtns[0].click();
+              opened = true;
+            } else if (openBtns.length > 1 && folderName) {
+              const matchedBtn = openBtns.find(b => {
+                const card = b.closest("div.rounded-2xl, div.rounded-xl, div.border, article, section");
+                return card && (card.textContent || "").includes(folderName);
+              });
+              (matchedBtn || openBtns[0]).click();
+              opened = true;
+            }
+          }
+        }
+
+        setTimeout(() => {
+          if (typeof window.NS_V2?.switchWorkspaceTab === "function") {
+            window.NS_V2.switchWorkspaceTab(tabName);
+          }
+          clickTabButtonInDom(tabName);
+        }, 30);
+      } finally {
+        setTimeout(() => { isRestoring = false; }, 120);
+      }
+    }
+
+    ["pointerdown", "touchstart", "click"].forEach(evtName => {
+      document.addEventListener(evtName, function (e) {
+        const t = e.target;
+        const btn = t.closest("button, a");
+
+        if (btn && /Daftar Folder/i.test(btn.textContent || "")) {
+          window.__NS_STAY_WS_UNTIL__ = 0;
+          window.__NS_LOCKED_FOLDER_ID__ = null;
+          return;
+        }
+
+        if (isFolderWorkspaceCurrentlyOpen()) {
+          if (btn && btn.tagName === "A" && (!btn.getAttribute("href") || btn.getAttribute("href") === "#")) {
+            e.preventDefault();
+          }
+          if (btn && btn.tagName === "BUTTON" && !btn.getAttribute("type")) {
+            btn.setAttribute("type", "button");
+          }
+          lockCurrentWorkspace();
+          [20, 80, 180, 400].forEach(ms => setTimeout(reopenFolderAndTab, ms));
+        }
+      }, true);
+    });
+
+    const observer = new MutationObserver(() => {
+      if (Date.now() <= (window.__NS_STAY_WS_UNTIL__ || 0) && !isFolderWorkspaceCurrentlyOpen()) {
+        reopenFolderAndTab();
+      }
+    });
+    window.addEventListener("DOMContentLoaded", () => {
+      if (document.body) {
+        observer.observe(document.body, { childList: true, subtree: true });
+      }
+    });
+  })();
+
+  // =========================================================================
+  // 0D. PROTEKSI PENYIMPANAN FOLDER (ANTI HILANG SAAT REFRESH / CLOUD SYNC)
+  // =========================================================================
+  function compactFoldersForStorage(list) {
+    if (!Array.isArray(list)) return [];
+    return list.map(f => ({
+      ...f,
+      updatedAt: f.updatedAt || Date.now(),
+      materials: Array.isArray(f.materials)
+        ? f.materials.map(m => ({
+            ...m,
+            text: typeof m.text === "string" ? m.text.slice(0, 22000) : "",
+          }))
+        : [],
+    }));
+  }
+
+  function mergeFolderLists(primaryList, backupList) {
+    const map = new Map();
+    [...(Array.isArray(backupList) ? backupList : []), ...(Array.isArray(primaryList) ? primaryList : [])].forEach(f => {
+      if (!f || !f.id) return;
+      const key = String(f.id);
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, f);
+      } else {
+        const tNew = Number(f.updatedAt) || 0;
+        const tOld = Number(existing.updatedAt) || 0;
+        const matNew = Array.isArray(f.materials) ? f.materials.length : 0;
+        const matOld = Array.isArray(existing.materials) ? existing.materials.length : 0;
+        if (tNew >= tOld || matNew > matOld) {
+          map.set(key, {
+            ...existing,
+            ...f,
+            materials: matNew >= matOld ? f.materials : existing.materials,
+            learningData: { ...(existing.learningData || {}), ...(f.learningData || {}) },
+          });
+        }
+      }
+    });
+    return Array.from(map.values());
+  }
+
+  function getFolders() {
+    try {
+      const main = JSON.parse(localStorage.getItem(FOLDERS_KEY) || "[]");
+      const backup = JSON.parse(localStorage.getItem(FOLDERS_BACKUP_KEY) || "[]");
+      if (backup.length > main.length) {
+        const merged = mergeFolderLists(main, backup);
+        saveFolders(merged);
+        return merged;
+      }
+      return Array.isArray(main) ? main : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function saveFolders(list) {
+    const compacted = compactFoldersForStorage(list);
+    const json = JSON.stringify(compacted);
+    try {
+      localStorage.setItem(FOLDERS_KEY, json);
+      localStorage.setItem(FOLDERS_BACKUP_KEY, json);
+    } catch (e) {
+      const ultraCompact = compacted.map(f => ({
+        ...f,
+        materials: (f.materials || []).map(m => ({ ...m, text: (m.text || "").slice(0, 8000) })),
+      }));
+      const fallbackJson = JSON.stringify(ultraCompact);
+      try {
+        localStorage.setItem(FOLDERS_KEY, fallbackJson);
+        localStorage.setItem(FOLDERS_BACKUP_KEY, fallbackJson);
+      } catch (_) {}
+    }
+  }
+
+  (function installFolderPersistenceGuard() {
+    const origSetItem = localStorage.setItem.bind(localStorage);
+    localStorage.setItem = function (key, value) {
+      if (key === FOLDERS_KEY) {
+        try {
+          const incoming = JSON.parse(value || "[]");
+          const backup = JSON.parse(localStorage.getItem(FOLDERS_BACKUP_KEY) || "[]");
+          const isExplicitDelete = Boolean(window.__NS_ALLOW_FOLDER_DELETE__);
+          if (!isExplicitDelete && Array.isArray(backup) && backup.length > incoming.length) {
+            const merged = compactFoldersForStorage(mergeFolderLists(incoming, backup));
+            const mergedStr = JSON.stringify(merged);
+            origSetItem(FOLDERS_KEY, mergedStr);
+            origSetItem(FOLDERS_BACKUP_KEY, mergedStr);
+            return;
+          }
+          const compactedStr = JSON.stringify(compactFoldersForStorage(incoming));
+          origSetItem(FOLDERS_KEY, compactedStr);
+          origSetItem(FOLDERS_BACKUP_KEY, compactedStr);
+          return;
+        } catch (_) {}
+      }
+      return origSetItem(key, value);
+    };
+
+    document.addEventListener("click", function (e) {
+      if (e.target.closest("[data-delete-folder], .delete-folder-btn, [title*='Hapus Folder']")) {
+        window.__NS_ALLOW_FOLDER_DELETE__ = true;
+        setTimeout(() => { window.__NS_ALLOW_FOLDER_DELETE__ = false; }, 1500);
+      }
+    }, true);
+
+    window.addEventListener("DOMContentLoaded", () => {
+      getFolders();
+    });
+  })();
+
+  function getProfileSafe() {
+    try {
+      return JSON.parse(localStorage.getItem(PROFILE_KEY) || "{}");
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function isVipUser() {
+    const p = getProfileSafe();
+    if (p.vipUntil && new Date(p.vipUntil).getTime() > Date.now()) {
+      return true;
+    }
+    return false;
+  }
+
+  function getActiveModelId() {
+    return isVipUser() ? MODEL_70B_ACTIVE : MODEL_8B_ACTIVE;
+  }
+
+  function getUserId() {
+    const fbUid = window.firebase?.auth?.()?.currentUser?.uid;
+    if (fbUid) return fbUid;
+    const p = getProfileSafe();
+    return p.uid || p.email || p.certSerial || "guest_local";
+  }
+
+  function getDailyLimits() {
+    return isVipUser()
+      ? { tutor: 60, generate: 30 }
+      : { tutor: 15, generate: 10 };
+  }
+
+  function getLocalQuota() {
+    const today = getTodayISO();
+    try {
+      const raw = JSON.parse(localStorage.getItem(QUOTA_KEY) || "{}");
+      if (raw.date === today && raw.ver === QUOTA_SCHEMA_VER) {
+        return {
+          ver: QUOTA_SCHEMA_VER,
+          date: today,
+          tutor: Number(raw.tutor) || 0,
+          generate: Number(raw.generate) || 0,
+          rewardedChats: Number(raw.rewardedChats) || 0,
+        };
+      }
+    } catch (_) {}
+    const fresh = { ver: QUOTA_SCHEMA_VER, date: today, tutor: 0, generate: 0, rewardedChats: 0 };
+    localStorage.setItem(QUOTA_KEY, JSON.stringify(fresh));
+    return fresh;
+  }
+
+  function saveLocalQuota(q) {
+    localStorage.setItem(QUOTA_KEY, JSON.stringify({ ...q, ver: QUOTA_SCHEMA_VER }));
+  }
+
+  function giveStudyRewards(xpAmount, coinAmount, reason) {
+    const cap = getDailyEarnState();
+    const remXp = Math.max(0, DAILY_XP_CAP - cap.xp);
+    const remCoins = Math.max(0, DAILY_COIN_CAP - cap.coins);
+    const finalXp = Math.min(remXp, Math.max(0, Number(xpAmount) || 0));
+    const finalCoins = Math.min(remCoins, Math.max(0, Number(coinAmount) || 0));
+
+    if (finalXp <= 0 && finalCoins <= 0) return;
+
+    cap.xp += finalXp;
+    cap.coins += finalCoins;
+    saveDailyEarnState(cap);
+
+    try {
+      const p = getProfileSafe();
+      p.xp = (Number(p.xp) || 0) + finalXp;
+      p.coins = (Number(p.coins) || 0) + finalCoins;
+      localStorage.setItem(PROFILE_KEY, JSON.stringify(p));
+      const st = computeLevelStateFromXP(p.xp);
+      const hx = document.getElementById("home-xp");
+      const hl = document.getElementById("home-level");
+      if (hx) hx.textContent = `${p.xp} XP`;
+      if (hl) hl.textContent = `Lv. ${st.level}`;
+      if (reason) toast(`+${finalXp} XP & +${finalCoins} Koin: ${reason}`);
+    } catch (_) {}
+  }
+
+  function getCFSettings() {
+    try {
+      const raw = localStorage.getItem(CF_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return {
+        mode: parsed.mode || "server",
+        accountId: parsed.accountId || "",
+        apiToken: parsed.apiToken || "",
+        model: getActiveModelId(),
+      };
+    } catch (_) {
+      return {
+        mode: "server",
+        accountId: "",
+        apiToken: "",
+        model: getActiveModelId(),
+      };
+    }
+  }
+
+  function saveCFSettings(cfg) {
+    localStorage.setItem(CF_KEY, JSON.stringify({
+      mode: cfg.mode || "server",
+      accountId: cfg.accountId || "",
+      apiToken: cfg.apiToken || "",
+      model: getActiveModelId(),
+    }));
+  }
+
+  function getActiveFolder() {
+    if (window.NS_V2?.getActiveFolder) {
+      const f = window.NS_V2.getActiveFolder();
+      if (f) return f;
+    }
+    const folders = getFolders();
+    if (window.__NS_LOCKED_FOLDER_ID__) {
+      const found = folders.find(f => String(f.id) === String(window.__NS_LOCKED_FOLDER_ID__));
+      if (found) return found;
+    }
+    return folders[0] || null;
+  }
+
+  function collectFolderContext(folder) {
+    if (!folder || !Array.isArray(folder.materials) || !folder.materials.length) {
+      return "";
+    }
+    return folder.materials
+      .map((m, i) => `=== SUMBER ${i + 1}: ${m.title} ===\n${(m.text || "").trim().slice(0, 3500)}`)
+      .join("\n\n")
+      .slice(0, 7000);
+  }
+
+  // =========================================================================
+  // 1. INISIALISASI PANEL CHAT DI DALAM FOLDER (RIWAYAT + TOOLBAR + KUOTA)
+  // =========================================================================
+  function initChatPane(folder) {
+    const msgBox = document.getElementById("v2-chat-messages");
+    const slot = document.getElementById("v2-ai-quickbar-slot");
+    if (!msgBox || !slot) return;
+
+    const cfg = getCFSettings();
+    const vip = isVipUser();
+    const q = getLocalQuota();
+    const lim = getDailyLimits();
+    const remTutor = Math.max(0, lim.tutor - q.tutor);
+    const remGen = Math.max(0, lim.generate - q.generate);
+
+    const statusBadge = cfg.mode === "sim"
+      ? `<span class="font-extrabold text-amber-600">🧠 Mode Simulasi Lokal</span>`
+      : vip
+      ? `<span class="font-extrabold text-amber-500">⭐ Scholar VIP • AI Llama 3.3 70B</span>`
+      : `<span class="font-extrabold text-emerald-600 dark:text-emerald-400">☁️ Cloudflare AI (8B FP8)</span>`;
+
+    slot.innerHTML = `
+      <div class="p-2.5 rounded-xl bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200 dark:border-[#263A32] space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+          ${statusBadge}
+          <span class="font-bold opacity-75">Sisa Hari Ini: 💬 ${remTutor}/${lim.tutor} • 📚 ${remGen}/${lim.generate}</span>
+        </div>
+        <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+          <button type="button" data-ai-tool="summary" class="px-2.5 py-1 rounded-lg bg-[#1B4332] text-white text-[11px] font-bold whitespace-nowrap shrink-0">📝 Buat Rangkuman</button>
+          <button type="button" data-ai-tool="slides" class="px-2.5 py-1 rounded-lg bg-[#1B4332] text-white text-[11px] font-bold whitespace-nowrap shrink-0">🎞️ Buat Slide</button>
+          <button type="button" data-ai-tool="infographic" class="px-2.5 py-1 rounded-lg bg-[#1B4332] text-white text-[11px] font-bold whitespace-nowrap shrink-0">📊 Buat Infografik</button>
+          <button type="button" data-ai-tool="flashcards" class="px-2.5 py-1 rounded-lg bg-[#1B4332] text-white text-[11px] font-bold whitespace-nowrap shrink-0">🗂️ Buat Flashcard</button>
+          <button type="button" data-ai-tool="quiz" class="px-2.5 py-1 rounded-lg bg-[#1B4332] text-white text-[11px] font-bold whitespace-nowrap shrink-0">❓ Buat Kuis</button>
+          <button type="button" data-ai-prompt="Jelaskan isi materi dari sumber PDF di folder ini secara runtut dengan contoh nyata." class="px-2.5 py-1 rounded-lg border border-gray-300 dark:border-[#263A32] text-[11px] font-bold whitespace-nowrap shrink-0">💡 Jelaskan Santai</button>
+          <button type="button" data-ai-prompt="Buatkan 3 contoh soal latihan beserta pembahasan langkah demi langkah berdasarkan isi teks di folder ini." class="px-2.5 py-1 rounded-lg border border-gray-300 dark:border-[#263A32] text-[11px] font-bold whitespace-nowrap shrink-0">🧮 Contoh Soal</button>
+        </div>
+      </div>
+    `;
+
+    const history = folder?.chatHistory || [];
+    if (!history.length) {
+      msgBox.innerHTML = `
+        <div class="p-3.5 rounded-xl bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200/70 dark:border-[#263A32] text-xs leading-relaxed">
+          <div class="font-extrabold text-[#1B4332] dark:text-emerald-400 mb-1">🌿 Tutor Nation Study</div>
+          Halo! Saya sudah membaca isi materi pada folder <strong>${esc(folder.name)}</strong>. Tanyakan apa saja atau pilih tombol alat belajar di bawah ini.
+        </div>
+      `;
+    } else {
+      msgBox.innerHTML = "";
+      history.forEach(item => {
+        appendChatBubble(item.role, esc(item.text), "", item.jumpTab || "");
+      });
+    }
+  }
+
+  function appendChatBubble(role, htmlContent, id = "", jumpTab = "") {
+    const box = document.getElementById("v2-chat-messages");
+    if (!box) return null;
+
+    const tabNames = {
+      summary: "📖 Buka Tab Rangkuman →",
+      slides: "🎞️ Buka Tab Slide →",
+      infographic: "📊 Buka Tab Infografik →",
+      flashcards: "🗂️ Buka Tab Flashcard →",
+      quiz: "❓ Buka Tab Kuis →",
+    };
+
+    const wrap = document.createElement("div");
+    if (id) wrap.id = id;
+    wrap.className = role === "user"
+      ? "w-full flex justify-end my-1.5"
+      : "w-full flex justify-start my-1.5";
+
+    const jumpBtnHtml = jumpTab && tabNames[jumpTab]
+      ? `<div class="mt-2.5 pt-2 border-t border-gray-200/70 dark:border-[#263A32]">
+           <button type="button" data-jump-ws-tab="${esc(jumpTab)}" class="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-extrabold shadow-2xs">
+             ${tabNames[jumpTab]}
+           </button>
+         </div>`
+      : "";
+
+    wrap.innerHTML =
+      role === "user"
+        ? `<div class="max-w-[82%] rounded-2xl rounded-br-sm px-3.5 py-2.5 text-xs sm:text-sm text-white shadow-xs break-words" style="background-color:#1B4332;">${htmlContent}</div>`
+        : `<div class="max-w-[90%] rounded-2xl rounded-bl-sm px-3.5 py-2.5 text-xs sm:text-sm bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200 dark:border-[#263A32] leading-relaxed break-words">
+             <div class="text-[11px] font-extrabold text-[#1B4332] dark:text-emerald-400 mb-1">🌿 Tutor Nation Study</div>
+             <div class="whitespace-pre-wrap">${htmlContent}</div>
+             ${jumpBtnHtml}
+           </div>`;
+
+    box.appendChild(wrap);
+    box.scrollTop = box.scrollHeight;
+    return wrap;
+  }
+
+  // =========================================================================
+  // 2. ANIMASI TUNGGU CHAT AI
+  // =========================================================================
+  function showWaitingIndicator(customStatus = "AI sedang membaca materi PDF & menyusun jawaban") {
+    aiState.busy = true;
+    aiState.waitSeconds = 0;
+
+    const submitBtn = document.getElementById("v2-chat-submit");
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "⏳...";
+      submitBtn.classList.add("opacity-60");
+    }
+
+    const waitHtml = `
+      <div class="flex items-center gap-2.5 py-1 text-xs font-bold text-[#1B4332] dark:text-emerald-400">
+        <span class="inline-flex items-center gap-1 shrink-0">
+          <span class="w-2 h-2 rounded-full bg-amber-500 animate-bounce" style="animation-delay:0ms"></span>
+          <span class="w-2 h-2 rounded-full bg-amber-500 animate-bounce" style="animation-delay:150ms"></span>
+          <span class="w-2 h-2 rounded-full bg-amber-500 animate-bounce" style="animation-delay:300ms"></span>
+        </span>
+        <span id="v2-ai-wait-text">⏳ ${esc(customStatus)}... (0d)</span>
+      </div>
+    `;
+    appendChatBubble("ai", waitHtml, "v2-ai-waiting-bubble");
+
+    clearInterval(aiState.waitTimerId);
+    aiState.waitTimerId = setInterval(() => {
+      aiState.waitSeconds += 1;
+      const lbl = document.getElementById("v2-ai-wait-text");
+      if (lbl) {
+        lbl.textContent = `⏳ ${customStatus}... (${aiState.waitSeconds}d)`;
+      }
+    }, 1000);
+  }
+
+  function hideWaitingIndicator() {
+    aiState.busy = false;
+    clearInterval(aiState.waitTimerId);
+    aiState.waitTimerId = null;
+
+    const bubble = document.getElementById("v2-ai-waiting-bubble");
+    if (bubble) bubble.remove();
+
+    const submitBtn = document.getElementById("v2-chat-submit");
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Kirim";
+      submitBtn.classList.remove("opacity-60");
+    }
+  }
+
+  // =========================================================================
+  // 3. PENGATURAN PEMBATAS KUOTA AI & STATUS SCHOLAR VIP
+  // =========================================================================
+  function upgradeSettingsModal() {
+    const modal = document.getElementById("settings-modal");
+    if (!modal) return;
+
+    const oldSelect = document.getElementById("ai-mode-select");
+    const targetContainer = document.getElementById("v2-cf-settings-box")?.parentElement || oldSelect?.parentElement?.parentElement;
+    if (!targetContainer) return;
+
+    const cfg = getCFSettings();
+    const vip = isVipUser();
+    const q = getLocalQuota();
+    const lim = getDailyLimits();
+    const p = getProfileSafe();
+
+    const tutorPct = Math.min(100, Math.round((q.tutor / lim.tutor) * 100));
+    const genPct = Math.min(100, Math.round((q.generate / lim.generate) * 100));
+
+    targetContainer.innerHTML = `
+      <div id="v2-cf-settings-box" class="space-y-3.5">
+        <div class="p-3.5 rounded-xl bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200 dark:border-[#263A32] space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <div class="text-xs font-extrabold">📊 Pembatas Kuota AI Harian</div>
+              <div class="text-[11px] opacity-70">Reset otomatis setiap hari pukul 00.00</div>
+            </div>
+            <span class="px-2.5 py-1 rounded-full text-[11px] font-extrabold ${
+              vip ? "bg-amber-500 text-white" : "bg-[#1B4332] text-white"
+            }">
+              ${vip ? "⭐ Scholar VIP (70B)" : "Standar (8B FP8)"}
+            </span>
+          </div>
+
+          <div class="space-y-2 text-xs">
+            <div>
+              <div class="flex justify-between font-bold mb-1">
+                <span>💬 Tanya Tutor AI</span>
+                <span>${q.tutor} / ${lim.tutor} kali</span>
+              </div>
+              <div class="w-full h-2 rounded-full bg-gray-200 dark:bg-gray-800 overflow-hidden">
+                <div class="h-full bg-[#1B4332] transition-all" style="width:${tutorPct}%"></div>
+              </div>
+            </div>
+
+            <div>
+              <div class="flex justify-between font-bold mb-1">
+                <span>📚 Buat Materi (Rangkuman / Kuis / Slide)</span>
+                <span>${q.generate} / ${lim.generate} sesi</span>
+              </div>
+              <div class="w-full h-2 rounded-full bg-gray-200 dark:bg-gray-800 overflow-hidden">
+                <div class="h-full bg-amber-500 transition-all" style="width:${genPct}%"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="pt-1 border-t border-gray-200 dark:border-[#263A32] flex items-center justify-between gap-2">
+            <span class="text-[11px] font-bold opacity-80">Saldo: 🪙 ${p.coins || 0} Koin</span>
+            <button type="button" id="v2-goto-vip-shop" class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-extrabold shadow-2xs">
+              ${vip ? "⭐ Perpanjang VIP di Profil" : "🚀 Buka AI 70B & Kuota VIP (Toko Koin)"}
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-xs font-bold uppercase tracking-wider opacity-70 mb-1">Mode Mesin AI</label>
+          <select id="v2-cf-mode" class="w-full rounded-xl border border-gray-300 dark:border-[#263A32] bg-white dark:bg-[#0D1512] px-3 py-2 text-sm font-semibold">
+            <option value="server" ${cfg.mode === "server" ? "selected" : ""}>☁️ Server Cloudflare AI (${vip ? "Llama 3.3 70B VIP" : "Llama 3.1 8B FP8"})</option>
+            <option value="sim" ${cfg.mode === "sim" ? "selected" : ""}>🧠 Mode Simulasi Lokal (Hemat 0 Kuota)</option>
+            <option value="cloudflare" ${cfg.mode === "cloudflare" ? "selected" : ""}>🔑 Token Cloudflare Pribadi (Opsional)</option>
+          </select>
+        </div>
+
+        <div id="v2-cf-credentials" class="${cfg.mode === "cloudflare" ? "" : "hidden"} space-y-2.5 p-3 rounded-xl bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200 dark:border-[#263A32]">
+          <div>
+            <label class="block text-[11px] font-bold uppercase opacity-75 mb-1">Cloudflare Account ID</label>
+            <input type="text" id="v2-cf-account" value="${esc(cfg.accountId)}" placeholder="Contoh: 8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d" class="w-full rounded-xl border border-gray-300 dark:border-[#263A32] bg-white dark:bg-[#16221D] px-3 py-2 text-xs font-mono" />
+          </div>
+          <div>
+            <label class="block text-[11px] font-bold uppercase opacity-75 mb-1">Cloudflare API Token (Workers AI)</label>
+            <input type="password" id="v2-cf-token" value="${esc(cfg.apiToken)}" placeholder="Tempel API Token Cloudflare..." class="w-full rounded-xl border border-gray-300 dark:border-[#263A32] bg-white dark:bg-[#16221D] px-3 py-2 text-xs font-mono" />
+          </div>
+          <div class="flex items-center justify-between pt-1">
+            <span id="v2-cf-test-status" class="text-[11px] opacity-75">Tersimpan lokal di perangkatmu.</span>
+            <button type="button" id="v2-cf-test-btn" class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-bold">
+              🧪 Tes Koneksi
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  async function callCloudflareAI(messages, options = {}) {
+    const cfg = getCFSettings();
+    const vip = isVipUser();
+    const selectedModel = getActiveModelId();
+
+    const res = await fetch("/api/ai", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: options.action || "chat",
+        actionType: options.actionType || "tutor",
+        userId: getUserId(),
+        isVip: vip,
+        queryText: options.queryText || "",
+        hasFolderContext: Boolean(options.hasFolderContext),
+        skipQuota: Boolean(options.skipQuota),
+        accountId: cfg.mode === "cloudflare" ? cfg.accountId : "",
+        apiToken: cfg.mode === "cloudflare" ? cfg.apiToken : "",
+        model: selectedModel,
+        messages,
+      }),
+    });
+
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      const err = new Error(data.error || "Gagal terhubung ke server AI.");
+      err.quotaExceeded = Boolean(data.quotaExceeded);
+      throw err;
+    }
+
+    return data;
+  }
+
+  // =========================================================================
+  // 4. PARSER DELIMITER TERSTRUKTUR + JSON (ANTI GAGAL PADA LLAMA 8B)
+  // =========================================================================
+  function cleanFieldText(str) {
+    return String(str || "")
+      .replace(/^\*+|\*+$/g, "")
+      .replace(/^["']+|["']+$/g, "")
+      .trim();
+  }
+
+  function extractLineValue(block, prefixes) {
+    const lines = block.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim().replace(/^\*+|\*+$/g, "");
+      for (const p of prefixes) {
+        const re = new RegExp(`^${p}\\s*[:\\-\\.]\\s*(.+)$`, "i");
+        const m = line.match(re);
+        if (m) return cleanFieldText(m[1]);
+      }
+    }
+    return "";
+  }
+
+  function parseDelimiterQuiz(rawText) {
+    if (!rawText) return null;
+    const text = String(rawText).replace(/\r/g, "");
+    let blocks = text.split(/===\s*SOAL\s*===/i).map(b => b.trim()).filter(Boolean);
+    if (blocks.length < 2) {
+      blocks = text.split(/\n\s*(?=(?:\*\*)?\d+[\.\)]\s+)/).map(b => b.trim()).filter(Boolean);
+    }
+
+    const letterMap = { A: 0, B: 1, C: 2, D: 3 };
+    const results = [];
+
+    for (const blk of blocks) {
+      let question = extractLineValue(blk, ["TANYA", "PERTANYAAN", "SOAL", "QUESTION"]);
+      if (!question) {
+        const firstLine = blk.split("\n")[0]?.trim().replace(/^\*+|\*+$/g, "");
+        if (firstLine && /^\d+[\.\)]\s+/.test(firstLine)) {
+          question = firstLine.replace(/^\d+[\.\)]\s+/, "").trim();
+        }
+      }
+
+      const optA = extractLineValue(blk, ["A", "OPSI A", "PILIHAN A"]);
+      const optB = extractLineValue(blk, ["B", "OPSI B", "PILIHAN B"]);
+      const optC = extractLineValue(blk, ["C", "OPSI C", "PILIHAN C"]);
+      const optD = extractLineValue(blk, ["D", "OPSI D", "PILIHAN D"]);
+      const kunciRaw = extractLineValue(blk, ["KUNCI", "JAWABAN", "ANSWER", "BENAR"]);
+      const bahas = extractLineValue(blk, ["BAHAS", "PEMBAHASAN", "PENJELASAN", "EXPLANATION"]);
+
+      if (question && optA && optB && optC && optD) {
+        const letter = (kunciRaw || "A").toUpperCase().replace(/[^A-D]/g, "").charAt(0);
+        const ansIdx = letterMap[letter] !== undefined ? letterMap[letter] : 0;
+        results.push({
+          question,
+          options: [optA, optB, optC, optD],
+          answer: ansIdx,
+          explanation: bahas || `Jawaban yang benar adalah ${["A", "B", "C", "D"][ansIdx]} sesuai materi pada PDF.`,
+        });
+      }
+    }
+    return results.length >= 2 ? results : null;
+  }
+
+  function parseDelimiterFlashcards(rawText) {
+    if (!rawText) return null;
+    const text = String(rawText).replace(/\r/g, "");
+    let blocks = text.split(/===\s*KARTU\s*===/i).map(b => b.trim()).filter(Boolean);
+    if (blocks.length < 2) {
+      blocks = text.split(/\n\s*(?=(?:\*\*)?(?:Kartu\s*)?\d+[\.\):]\s*)/i).map(b => b.trim()).filter(Boolean);
+    }
+
+    const cards = [];
+    for (const blk of blocks) {
+      const front = extractLineValue(blk, ["DEPAN", "PERTANYAAN", "TANYA", "FRONT", "ISTILAH", "KONSEP"]);
+      const back = extractLineValue(blk, ["BELAKANG", "JAWABAN", "JAWAB", "BACK", "DEFINISI", "PENJELASAN"]);
+      if (front && back) {
+        cards.push({ front, back });
+      }
+    }
+    return cards.length >= 2 ? cards : null;
+  }
+
+  function parseDelimiterSlides(rawText) {
+    if (!rawText) return null;
+    const text = String(rawText).replace(/\r/g, "");
+    const blocks = text.split(/===\s*SLIDE\s*===/i).map(b => b.trim()).filter(Boolean);
+    const slides = [];
+    for (let i = 0; i < blocks.length; i++) {
+      const blk = blocks[i];
+      const title = extractLineValue(blk, ["JUDUL", "TITLE", "TOPIK"]);
+      const p1 = extractLineValue(blk, ["POIN1", "POIN 1", "ISI1", "BULLET1"]);
+      const p2 = extractLineValue(blk, ["POIN2", "POIN 2", "ISI2", "BULLET2"]);
+      const p3 = extractLineValue(blk, ["POIN3", "POIN 3", "ISI3", "BULLET3"]);
+      const note = extractLineValue(blk, ["CATATAN", "NOTE"]);
+      const bullets = [p1, p2, p3].filter(Boolean);
+      if (title && bullets.length) {
+        slides.push({
+          title,
+          bullets,
+          note: note || `Slide ${slides.length + 1}`,
+        });
+      }
+    }
+    return slides.length >= 2 ? slides : null;
+  }
+
+  function parseDelimiterInfographic(rawText, folder) {
+    if (!rawText) return null;
+    const text = String(rawText).replace(/\r/g, "");
+    const topic = folder?.subject || folder?.name || "Materi Pelajaran";
+    const headline = extractLineValue(text, ["JUDUL_UTAMA", "JUDUL", "TITLE"]) || `Infografik: ${folder?.name || topic}`;
+    const subtitle = extractLineValue(text, ["SUBJUDUL", "SUBTITLE"]) || `Ringkasan Visual ${topic}`;
+    const conclusion = extractLineValue(text, ["KESIMPULAN", "CONCLUSION"]);
+
+    const blocks = text.split(/===\s*POIN\s*===/i).slice(1);
+    const pts = [];
+    for (const blk of blocks) {
+      const title = extractLineValue(blk, ["NAMA", "JUDUL", "TITLE"]);
+      const desc = extractLineValue(blk, ["ISI", "DESKRIPSI", "DESC", "PENJELASAN"]);
+      if (title && desc) {
+        pts.push({ title, desc });
+      }
+    }
+    if (pts.length >= 2) {
+      return {
+        title: headline,
+        headline,
+        subtitle,
+        points: pts,
+        items: pts,
+        conclusion: conclusion || `Inti utama ${topic}: ${pts[0].desc}`,
+      };
+    }
+    return null;
+  }
+
+  function extractJSONObjectsFallback(text) {
+    if (!text) return null;
+    try {
+      const cleaned = String(text).replace(/```json/gi, "").replace(/```/g, "").trim();
+      try {
+        return JSON.parse(cleaned);
+      } catch (_) {}
+
+      const objMatches = cleaned.match(/\{[^{}]*\}/g);
+      if (objMatches && objMatches.length >= 2) {
+        const parsedObjs = [];
+        for (const m of objMatches) {
+          try {
+            parsedObjs.push(JSON.parse(m.replace(/,\s*}/g, "}")));
+          } catch (_) {}
+        }
+        if (parsedObjs.length >= 2) return parsedObjs;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function normalizeGeneratedToolData(toolType, rawReply, folder) {
+    if (!rawReply) return null;
+
+    if (toolType === "quiz") {
+      const fromDelim = parseDelimiterQuiz(rawReply);
+      if (fromDelim) return fromDelim;
+
+      const parsed = extractJSONObjectsFallback(rawReply);
+      const arr = Array.isArray(parsed) ? parsed : parsed?.quiz || parsed?.questions;
+      if (Array.isArray(arr) && arr.length) {
+        const letterMap = { A: 0, B: 1, C: 2, D: 3 };
+        const clean = arr
+          .map(q => {
+            const question = cleanFieldText(q.question || q.soal || q.pertanyaan || "");
+            const opts = Array.isArray(q.options) ? q.options.map(cleanFieldText).filter(Boolean) : [];
+            if (!question || opts.length < 4) return null;
+            let ans = q.answer ?? 0;
+            if (typeof ans === "string") {
+              ans = letterMap[ans.trim().toUpperCase().charAt(0)] ?? 0;
+            }
+            return {
+              question,
+              options: opts.slice(0, 4),
+              answer: Math.max(0, Math.min(3, Number(ans) || 0)),
+              explanation: cleanFieldText(q.explanation || q.pembahasan || "Sesuai dengan isi dokumen PDF."),
+            };
+          })
+          .filter(Boolean);
+        if (clean.length) return clean;
+      }
+      return null;
+    }
+
+    if (toolType === "flashcards") {
+      const fromDelim = parseDelimiterFlashcards(rawReply);
+      if (fromDelim) return fromDelim;
+
+      const parsed = extractJSONObjectsFallback(rawReply);
+      const arr = Array.isArray(parsed) ? parsed : parsed?.flashcards || parsed?.cards;
+      if (Array.isArray(arr) && arr.length) {
+        const clean = arr
+          .map(c => ({
+            front: cleanFieldText(c.front || c.pertanyaan || c.question || ""),
+            back: cleanFieldText(c.back || c.jawaban || c.answer || ""),
+          }))
+          .filter(c => c.front && c.back);
+        if (clean.length) return clean;
+      }
+      return null;
+    }
+
+    if (toolType === "slides") {
+      const fromDelim = parseDelimiterSlides(rawReply);
+      if (fromDelim) return fromDelim;
+
+      const parsed = extractJSONObjectsFallback(rawReply);
+      if (Array.isArray(parsed) && parsed.length) {
+        return parsed.map((s, i) => ({
+          title: cleanFieldText(s.title || `Slide ${i + 1}`),
+          bullets: Array.isArray(s.bullets) ? s.bullets.map(cleanFieldText).filter(Boolean) : ["Poin materi"],
+          note: cleanFieldText(s.note || `Slide ${i + 1}`),
+        }));
+      }
+      return null;
+    }
+
+    if (toolType === "infographic") {
+      const fromDelim = parseDelimiterInfographic(rawReply, folder);
+      if (fromDelim) return fromDelim;
+      return null;
+    }
+
+    return null;
+  }
+
+  // =========================================================================
+  // 5. CADANGAN LOKAL CERDAS (JIKA SERVER AI OFFLINE TOTAL)
+  // =========================================================================
+  function getCleanSummarizedSentences(folder) {
+    const context = collectFolderContext(folder);
+    const cleanedText = context
+      .replace(/=== SUMBER \d+:[^=]+===/g, " ")
+      .replace(/BAB\s+\d+\s*\|?\s*[A-Z0-9\s]+KELAS\s*\d+\s*[A-Z]?\.?/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    return cleanedText
+      .split(/(?<=[.!?])\s+/)
+      .map(s => s.trim())
+      .filter(s => s.length >= 30 && s.length <= 210);
+  }
+
+  function buildFallbackToolData(toolType, folder) {
+    const sentences = getCleanSummarizedSentences(folder);
+    const topic = folder?.subject || folder?.name || "Materi Pelajaran";
+    if (!sentences.length) return null;
+
+    if (toolType === "summary") {
+      return `📌 RANGKUMAN MATERI (${topic.toUpperCase()}):\n\n` +
+        sentences.slice(0, 5).map(s => `• ${s}`).join("\n");
+    }
+
+    if (toolType === "slides") {
+      return sentences.slice(0, 4).map((s, i) => ({
+        title: `Poin Utama #${i + 1}`,
+        bullets: [s],
+        note: `Slide ${i + 1}`,
+      }));
+    }
+
+    if (toolType === "infographic") {
+      const pts = sentences.slice(0, 4).map((s, i) => ({
+        title: `Konsep Inti #${i + 1}`,
+        desc: s,
+      }));
+      return {
+        title: `Infografik: ${folder?.name || topic}`,
+        headline: `Infografik: ${folder?.name || topic}`,
+        subtitle: `Peta Konsep ${topic}`,
+        points: pts,
+        items: pts,
+        conclusion: sentences[0],
+      };
+    }
+
+    if (toolType === "flashcards") {
+      return sentences.slice(0, 4).map(s => {
+        const words = s.split(" ");
+        const clue = words.slice(0, Math.min(5, words.length)).join(" ");
+        return {
+          front: `Lengkapi & jelaskan konsep berikut: "${clue}..."`,
+          back: s,
+        };
+      });
+    }
+
+    if (toolType === "quiz") {
+      return sentences.slice(0, 4).map((sent, idx) => {
+        const matchDef = sent.match(/^([A-Z][a-zA-Z\s]{3,35})\s+(?:adalah|merupakan|menjadi|berfungsi)\s+(.+)$/);
+        if (matchDef) {
+          const term = matchDef[1].trim();
+          const def = matchDef[2].trim();
+          const opts = [
+            def,
+            "Proses menghapus seluruh data sistem tanpa analisis",
+            "Metode menghafal tanpa memahami pola permasalahan",
+            "Perangkat keras untuk menyimpan cadangan listrik",
+          ];
+          const pos = idx % 4;
+          [opts[0], opts[pos]] = [opts[pos], opts[0]];
+          return {
+            question: `${idx + 1}. Berdasarkan teks materi, apakah yang dimaksud dengan ${term}?`,
+            options: opts,
+            answer: pos,
+            explanation: `Sesuai isi dokumen: "${sent}"`,
+          };
+        }
+        const opts = [
+          sent,
+          "Menghindari perencanaan langkah kerja dalam menyelesaikan masalah",
+          "Mengabaikan ketelitian dan logika saat mengambil keputusan",
+          "Tidak relevan dengan penerapan teknologi era digital",
+        ];
+        const pos = idx % 4;
+        [opts[0], opts[pos]] = [opts[pos], opts[0]];
+        return {
+          question: `${idx + 1}. Manakah pernyataan yang sesuai dengan isi teks pada dokumen "${folder?.name || topic}"?`,
+          options: opts,
+          answer: pos,
+          explanation: `Terdapat langsung dalam dokumen: "${sent}"`,
+        };
+      });
+    }
+    return null;
+  }
+
+  // =========================================================================
+  // 6. GENERATOR ALAT BELAJAR UTAMA
+  // =========================================================================
+  async function generateLearningTool(toolType, openTabDirectly = false) {
+    if (aiState.busy) return;
+    const folder = getActiveFolder();
+    if (!folder) {
+      toast("Buka salah satu folder Study terlebih dahulu.");
+      return;
+    }
+
+    const context = collectFolderContext(folder);
+    if (!context || context.length < 20) {
+      toast("⚠️ Folder ini belum berisi teks materi. Klik '+ Tambah Sumber' untuk unggah PDF/teks dulu!");
+      return;
+    }
+
+    const toolNames = {
+      summary: "Rangkuman",
+      slides: "Slide Presentasi",
+      infographic: "Infografik",
+      flashcards: "Flashcard",
+      quiz: "Kuis Latihan",
+    };
+    const label = toolNames[toolType] || "Materi Belajar";
+
+    const cfg = getCFSettings();
+    const q = getLocalQuota();
+    const lim = getDailyLimits();
+
+    if (cfg.mode !== "sim" && q.generate >= lim.generate) {
+      const warnMsg = `⚠️ Kuota harian Buat Materi (${lim.generate} sesi/hari) sudah habis! Buka Pengaturan (⚙️) atau tukarkan Koin ke Scholar VIP di Profil.`;
+      if (!openTabDirectly && document.getElementById("v2-chat-messages")) {
+        appendChatBubble("ai", esc(warnMsg));
+      } else {
+        toast(warnMsg);
+      }
+      return;
+    }
+
+    if (!openTabDirectly && document.getElementById("v2-chat-messages")) {
+      appendChatBubble("user", esc(`Buatkan ${label} otomatis dari semua sumber materi di folder ini.`));
+      showWaitingIndicator(`AI sedang membaca PDF & menyusun ${label}`);
+    } else {
+      toast(`⏳ AI sedang membaca isi PDF untuk menyusun ${label}...`);
+    }
+
+    let generated = null;
+    let usedServerAI = false;
+
+    try {
+      if (cfg.mode !== "sim") {
+        const prompts = {
+          summary:
+            `Bacalah teks materi berikut dengan teliti, lalu buat RANGKUMAN TERSTRUKTUR dalam Bahasa Indonesia yang merangkum seluruh isi dan subtopik penting dari teks tersebut (bukan hanya paragraf pertama). Gunakan poin-poin rapi dan cetak tebal istilah penting:\n\n${context}`,
+
+          slides:
+            `Sarikan seluruh isi teks materi berikut menjadi 4 slide presentasi yang mencakup bagian awal, tengah, dan akhir teks.\n` +
+            `Tulis jawabanmu PERSIS mengikuti format blok di bawah ini (4 blok ===SLIDE===):\n\n` +
+            `===SLIDE===\nJUDUL: Judul Slide 1\nPOIN1: Poin ringkas pertama dari teks\nPOIN2: Poin ringkas kedua dari teks\nPOIN3: Poin ringkas ketiga dari teks\nCATATAN: Ringkasan singkat\n\n` +
+            `Teks Materi:\n${context}`,
+
+          infographic:
+            `Sarikan seluruh isi teks materi berikut menjadi 4 konsep utama yang padat dan jelas (JANGAN menyalin mentah paragraf dari PDF, ringkas setiap poin menjadi 1-2 kalimat singkat).\n` +
+            `Tulis jawabanmu PERSIS mengikuti format di bawah ini:\n\n` +
+            `JUDUL_UTAMA: Judul Topik Utama dari Teks\n` +
+            `SUBJUDUL: Ringkasan 1 kalimat tentang keseluruhan materi\n` +
+            `===POIN===\nNAMA: Judul Konsep 1\nISI: Penjelasan singkat 1-2 kalimat dari teks\n` +
+            `===POIN===\nNAMA: Judul Konsep 2\nISI: Penjelasan singkat 1-2 kalimat dari teks\n` +
+            `===POIN===\nNAMA: Judul Konsep 3\nISI: Penjelasan singkat 1-2 kalimat dari teks\n` +
+            `===POIN===\nNAMA: Judul Konsep 4\nISI: Penjelasan singkat 1-2 kalimat dari teks\n` +
+            `KESIMPULAN: Kesimpulan utama 1 kalimat\n\n` +
+            `Teks Materi:\n${context}`,
+
+          flashcards:
+            `Bacalah teks materi berikut, lalu buatlah 5 kartu flashcard tanya-jawab yang membahas konsep, definisi, komponen, dan contoh yang ADA DI DALAM TEKS tersebut.\n` +
+            `Tulis jawabanmu PERSIS mengikuti format di bawah ini untuk setiap kartu (5 blok ===KARTU===):\n\n` +
+            `===KARTU===\nDEPAN: Pertanyaan spesifik tentang istilah/konsep dari dalam teks?\nBELAKANG: Jawaban ringkas dan jelas berdasarkan isi teks\n\n` +
+            `Teks Materi:\n${context}`,
+
+          quiz:
+            `Bacalah teks materi berikut dengan teliti! Buatlah 4 soal kuis pilihan ganda yang MENGUJI PEMAHAMAN ISI TEKS MATERI TERSEBUT (ambil istilah, konsep, langkah, tujuan, atau contoh yang tertulis di dalam teks, JANGAN membuat soal umum di luar teks!).\n` +
+            `Pastikan hanya ada 1 jawaban yang benar dan 3 pengecoh yang masuk akal.\n` +
+            `Tulis jawabanmu PERSIS mengikuti format di bawah ini untuk setiap soal (4 blok ===SOAL===):\n\n` +
+            `===SOAL===\nTANYA: Tulis pertanyaan spesifik berdasarkan isi teks?\nA: Pilihan jawaban A\nB: Pilihan jawaban B\nC: Pilihan jawaban C\nD: Pilihan jawaban D\nKUNCI: A\nBAHAS: Penjelasan singkat berdasarkan teks\n\n` +
+            `Teks Materi:\n${context}`,
+        };
+
+        const aiData = await callCloudflareAI(
+          [
+            {
+              role: "system",
+              content:
+                "Kamu adalah guru dan pembuat soal ujian Nation Study. Kamu WAJIB 100% berpatokan pada teks sumber PDF yang diberikan pengguna dan mengikuti format label baris (===SOAL===, ===KARTU===, dll.) secara persis tanpa pembuka atau penutup.",
+            },
+            { role: "user", content: prompts[toolType] },
+          ],
+          { actionType: "generate", hasFolderContext: true }
+        );
+
+        const rawReply = aiData.reply || "";
+        if (toolType === "summary") {
+          generated = rawReply.trim();
+        } else {
+          generated = normalizeGeneratedToolData(toolType, rawReply, folder);
+        }
+
+        if (generated) {
+          usedServerAI = true;
+        }
+      }
+    } catch (err) {
+      if (err.quotaExceeded) {
+        hideWaitingIndicator();
+        appendChatBubble("ai", esc("⚠️ " + err.message));
+        return;
+      }
+      toast("Server sibuk, memakai penyusun lokal: " + err.message);
+    }
+
+    if (!generated) {
+      await new Promise(r => setTimeout(r, 400));
+      generated = buildFallbackToolData(toolType, folder);
+    } else if (usedServerAI) {
+      const updatedQ = getLocalQuota();
+      updatedQ.generate = q.generate + 1;
+      saveLocalQuota(updatedQ);
+    }
+
+    if (!generated) {
+      hideWaitingIndicator();
+      toast("⚠️ Gagal menyusun materi. Pastikan sumber PDF memiliki teks yang dapat dibaca.");
+      return;
+    }
+
+    const folders = getFolders();
+    const idx = folders.findIndex(f => String(f.id) === String(folder.id));
+    if (idx !== -1) {
+      folders[idx].updatedAt = Date.now();
+      folders[idx].learningData = folders[idx].learningData || {};
+      folders[idx].learningData[toolType] = generated;
+      folders[idx].chatHistory = folders[idx].chatHistory || [];
+      const confirmMsg = `✅ ${label} berhasil dibuat dari isi materi PDF dan otomatis tersimpan ke tab ${label}!`;
+      folders[idx].chatHistory.push(
+        { role: "user", text: `Buatkan ${label} otomatis.` },
+        { role: "ai", text: confirmMsg, jumpTab: toolType }
+      );
+      saveFolders(folders);
+    }
+
+    hideWaitingIndicator();
+    if (typeof window.__NS_INC_MISSION__ === "function") {
+      window.__NS_INC_MISSION__("tool_2", 1);
+    }
+
+    const cap = getDailyEarnState();
+    if (cap.toolRewards < 5) {
+      cap.toolRewards += 1;
+      saveDailyEarnState(cap);
+      giveStudyRewards(8, 2, `Membuat ${label}`);
+    }
+    initChatPane(getActiveFolder());
+
+    if (openTabDirectly && window.NS_V2?.switchWorkspaceTab) {
+      window.NS_V2.switchWorkspaceTab(toolType);
+    } else if (document.getElementById("v2-chat-messages")) {
+      appendChatBubble(
+        "ai",
+        esc(`✅ ${label} berhasil dibuat dan otomatis tersimpan ke tab ${label}! Ketuk tombol di bawah untuk langsung membuka hasilnya:`),
+        "",
+        toolType
+      );
+    }
+  }
+
+  // =========================================================================
+  // 7. DETEKSI PERINTAH CHAT ALAMI -> OTOMATIS SIMPAN KE TAB
+  // =========================================================================
+  function detectToolCommandFromChat(userText) {
+    const lower = userText.toLowerCase().trim();
+    const isShortCommand = lower.length <= 80;
+
+    if (
+      lower === "rangkuman" ||
+      (isShortCommand && /(buat|buatkan|buatlah|bikin|tolong|coba)?\s*(rangkum|rangkuman|ringkas|ringkasan)/i.test(lower))
+    ) {
+      return "summary";
+    }
+    if (
+      lower === "slide" ||
+      (isShortCommand && /(buat|buatkan|buatlah|bikin|tolong)?\s*(slide|presentasi|ppt)/i.test(lower))
+    ) {
+      return "slides";
+    }
+    if (
+      lower === "infografik" ||
+      (isShortCommand && /(buat|buatkan|buatlah|bikin|tolong)?\s*(infografik|infografis|peta konsep|poster)/i.test(lower))
+    ) {
+      return "infographic";
+    }
+    if (
+      lower === "flashcard" ||
+      (isShortCommand && /(buat|buatkan|buatlah|bikin|tolong)?\s*(flashcard|flash card|kartu belajar|kartu tanya)/i.test(lower))
+    ) {
+      return "flashcards";
+    }
+    if (
+      lower === "kuis" ||
+      lower === "quiz" ||
+      (isShortCommand && /(buat|buatkan|buatlah|bikin|tolong)?\s*(kuis|quiz|latihan soal|soal pilihan ganda|soal baru)/i.test(lower))
+    ) {
+      return "quiz";
+    }
+    return null;
+  }
+
+  async function handleChatQuestion(userText) {
+    if (!userText || aiState.busy) return;
+
+    const detectedTool = detectToolCommandFromChat(userText);
+    if (detectedTool) {
+      return generateLearningTool(detectedTool, false);
+    }
+
+    const cfg = getCFSettings();
+    const q = getLocalQuota();
+    const lim = getDailyLimits();
+
+    if (cfg.mode !== "sim" && q.tutor >= lim.tutor) {
+      appendChatBubble("user", esc(userText));
+      appendChatBubble(
+        "ai",
+        esc(`⚠️ Kuota harian Tanya Tutor AI (${lim.tutor}x/hari) sudah habis.\n\nCapai Level 250 untuk membuka Scholar VIP 3 Bulan gratis atau kumpulkan Koin Study!`)
+      );
+      return;
+    }
+
+    const folder = getActiveFolder();
+    appendChatBubble("user", esc(userText));
+    showWaitingIndicator(isVipUser() ? "AI 70B sedang menganalisis materi" : "AI 8B sedang menyusun jawaban");
+
+    const context = collectFolderContext(folder);
+    const hasMaterials = Boolean(folder?.materials?.length);
+    let replyText = "";
+    let usedServerAI = false;
+
+    try {
+      if (cfg.mode !== "sim") {
+        const history = (folder?.chatHistory || []).slice(-4).map(m => ({
+          role: m.role === "user" ? "user" : "assistant",
+          content: m.text,
+        }));
+
+        const aiData = await callCloudflareAI(
+          [
+            {
+              role: "system",
+              content:
+                `Kamu adalah Tutor AI resmi "Nation Study" untuk pelajar Indonesia.\n` +
+                `ATURAN WAJIB:\n` +
+                `1. Jawab berdasarkan [CATATAN FOLDER] di bawah ini secara akurat dan runtut.\n` +
+                `2. Gunakan Bahasa Indonesia yang jelas, ramah pelajar, dan poin-poin singkat dengan cetak tebal (**kata kunci**).\n` +
+                `3. Untuk soal hitungan, wajib tuliskan langkah penyelesaian berurutan.\n\n` +
+                `[CATATAN FOLDER]\n${context || "Belum ada catatan materi."}`,
+            },
+            ...history,
+            { role: "user", content: userText },
+          ],
+          {
+            actionType: "tutor",
+            queryText: userText,
+            hasFolderContext: hasMaterials,
+          }
+        );
+
+        replyText = aiData.reply || "";
+        if (replyText.trim()) {
+          usedServerAI = true;
+        }
+      }
+    } catch (err) {
+      if (err.quotaExceeded) {
+        hideWaitingIndicator();
+        appendChatBubble("ai", esc("⚠️ " + err.message));
+        return;
+      }
+      replyText =
+        `⚠️ Server AI sedang sibuk (${err.message}).\n\nBerikut ringkasan dari catatan materimu:\n` +
+        (buildFallbackToolData("summary", folder) || "Belum ada teks materi di folder ini.");
+    }
+
+    if (!replyText) {
+      await new Promise(r => setTimeout(r, 450));
+      replyText =
+        (buildFallbackToolData("summary", folder) || "Silakan tambahkan sumber materi terlebih dahulu.") +
+        `\n\n💡 Tips: Pastikan mode Server Cloudflare AI aktif di Pengaturan (⚙️).`;
+    }
+
+    if (usedServerAI) {
+      const updatedQ = getLocalQuota();
+      updatedQ.tutor = q.tutor + 1;
+      if (typeof window.__NS_INC_MISSION__ === "function") {
+        window.__NS_INC_MISSION__("chat_8", 1);
+      }
+      if (updatedQ.rewardedChats < 5) {
+        updatedQ.rewardedChats += 1;
+        giveStudyRewards(3, 1, "Diskusi Tutor AI");
+      }
+      saveLocalQuota(updatedQ);
+    }
+
+    if (folder) {
+      const folders = getFolders();
+      const idx = folders.findIndex(f => String(f.id) === String(folder.id));
+      if (idx !== -1) {
+        folders[idx].updatedAt = Date.now();
+        folders[idx].chatHistory = folders[idx].chatHistory || [];
+        folders[idx].chatHistory.push(
+          { role: "user", text: userText },
+          { role: "ai", text: replyText }
+        );
+        saveFolders(folders);
+      }
+    }
+
+    hideWaitingIndicator();
+    initChatPane(getActiveFolder());
+  }
+
+  window.NS_V2_AI = {
+    initChatPane,
+    generateLearningTool,
+    handleChatQuestion,
+  };
+
+  // =========================================================================
+  // 8. EVENT LISTENERS
+  // =========================================================================
+  document.addEventListener("click", async function (e) {
+    const t = e.target;
+
+    if (t.closest("#open-settings-btn")) {
+      setTimeout(upgradeSettingsModal, 15);
+    }
+
+    if (t.closest("#v2-goto-vip-shop")) {
+      document.getElementById("settings-modal")?.classList.add("hidden");
+      document.querySelector('[data-nav-target="profil"]')?.click();
+      toast("Capai Level 250 untuk VIP 3 Bulan atau Level 500 untuk VIP 6 Bulan!");
+      return;
+    }
+
+    if (t.closest("#save-settings-btn")) {
+      const modeEl = document.getElementById("v2-cf-mode");
+      if (modeEl) {
+        saveCFSettings({
+          mode: modeEl.value,
+          accountId: document.getElementById("v2-cf-account")?.value.trim() || "",
+          apiToken: document.getElementById("v2-cf-token")?.value.trim() || "",
+          model: getActiveModelId(),
+        });
+        const folder = getActiveFolder();
+        if (folder && document.getElementById("v2-chat-messages")) {
+          initChatPane(folder);
+        }
+        toast("Pengaturan AI disimpan!");
+      }
+    }
+
+    if (t.closest("#v2-cf-test-btn")) {
+      const statusEl = document.getElementById("v2-cf-test-status");
+      const acc = document.getElementById("v2-cf-account")?.value.trim() || "";
+      const tok = document.getElementById("v2-cf-token")?.value.trim() || "";
+
+      if (!acc || !tok) {
+        if (statusEl) statusEl.textContent = "❌ Isi Account ID & API Token dulu.";
+        return;
+      }
+
+      saveCFSettings({ mode: "cloudflare", accountId: acc, apiToken: tok, model: getActiveModelId() });
+      if (statusEl) statusEl.textContent = "⏳ Menghubungi Cloudflare AI...";
+
+      try {
+        const resData = await callCloudflareAI(
+          [{ role: "user", content: "Balas singkat 1 kalimat: Halo Nation Study!" }],
+          { skipQuota: true }
+        );
+        if (statusEl) statusEl.textContent = "✅ Terhubung! AI: " + (resData.reply || "").slice(0, 40);
+      } catch (err) {
+        if (statusEl) statusEl.textContent = "❌ " + err.message;
+      }
+      return;
+    }
+
+    const toolBtn = t.closest("[data-ai-tool]");
+    if (toolBtn) {
+      generateLearningTool(toolBtn.getAttribute("data-ai-tool"), false);
+      return;
+    }
+
+    const promptBtn = t.closest("[data-ai-prompt]");
+    if (promptBtn) {
+      handleChatQuestion(promptBtn.getAttribute("data-ai-prompt"));
+      return;
+    }
+
+    if (t.closest("#v2-transcribe-audio-btn")) {
+      const st = document.getElementById("v2-audio-status");
+      const out = document.getElementById("v2-audio-text");
+      if (!aiState.lastAudioFile) {
+        toast("Pilih file audio MP3 terlebih dahulu.");
+        return;
+      }
+      if (aiState.lastAudioFile.size > 4 * 1024 * 1024) {
+        if (st) st.textContent = "⚠️ Ukuran audio > 4MB. Potong durasi atau ketik ringkasannya manual.";
+        return;
+      }
+      if (st) st.textContent = "⏳ Mentranskripsi suara via Cloudflare Whisper AI...";
+      try {
+        const buf = await aiState.lastAudioFile.arrayBuffer();
+        const bytes = Array.from(new Uint8Array(buf));
+        const cfg = getCFSettings();
+        const res = await fetch("/api/ai", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "transcribe",
+            userId: getUserId(),
+            accountId: cfg.mode === "cloudflare" ? cfg.accountId : "",
+            apiToken: cfg.mode === "cloudflare" ? cfg.apiToken : "",
+            audioBytes: bytes,
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.success) throw new Error(json.error || "Gagal transkrip.");
+        if (out) out.value = json.text;
+        if (st) st.textContent = "✅ Suara berhasil diubah menjadi teks!";
+      } catch (err) {
+        if (st) st.textContent = "❌ " + err.message;
+      }
+    }
+  });
+
+  document.addEventListener("submit", function (e) {
+    if (e.target && e.target.id === "v2-chat-form") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const input = document.getElementById("v2-chat-input");
+      if (!input) return;
+      const msg = input.value.trim();
+      if (!msg) return;
+      input.value = "";
+      handleChatQuestion(msg);
+    }
+  }, true);
+
+  document.addEventListener("change", function (e) {
+    if (e.target?.id === "v2-cf-mode") {
+      document.getElementById("v2-cf-credentials")?.classList.toggle("hidden", e.target.value !== "cloudflare");
+    }
+
+    if (e.target?.id === "v2-audio-file" && e.target.files?.[0]) {
+      aiState.lastAudioFile = e.target.files[0];
+      const cfg = getCFSettings();
+      const st = document.getElementById("v2-audio-status");
+      if (cfg.mode !== "sim" && st && !document.getElementById("v2-transcribe-audio-btn")) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.id = "v2-transcribe-audio-btn";
+        btn.className = "mt-1.5 px-3 py-1.5 rounded-xl bg-amber-500 text-white text-xs font-bold block";
+        btn.textContent = "🎙️ Transkrip Otomatis via Cloudflare AI";
+        st.parentNode.insertBefore(btn, st.nextSibling);
+      }
+    }
+  });
+})();
