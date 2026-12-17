@@ -575,7 +575,7 @@
   <script src="v2-core.js"></script>
   <script src="v2-profile.js"></script>
   <script src="v2-tools.js"></script>
-  <script src="v2-ai.js?v=8.0"></script>
+  <script src="v2-ai.js?v=9.0"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
   <script src="v2-social.js"></script>
@@ -905,7 +905,6 @@
         if (/^keluar$/i.test(txt)) {
           lastHandledLoginUid = "";
           localStorage.removeItem("nationStudy_profile");
-          localStorage.removeItem("nationStudy_folders");
           localStorage.removeItem("nationStudy_peakXp");
           localStorage.removeItem("nationStudy_checkedQuests");
           localStorage.removeItem(ACTIVE_UID_KEY);
