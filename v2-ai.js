@@ -228,40 +228,58 @@
   const origSetItem = Storage.prototype.setItem;
   const origRemoveItem = Storage.prototype.removeItem;
 
+    function isFolderLikeKey(k) {
+    return (
+      k === FOLDERS_KEY ||
+      (/folder|notebook|materi/i.test(String(k || "")) &&
+        !/vault|deleted|chat|quota|claim|backup/i.test(String(k || "")))
+    );
+  }
+
   if (!window.__nsV91StoragePatched) {
     window.__nsV91StoragePatched = true;
 
     Storage.prototype.setItem = function (key, value) {
-      if (this === window.localStorage && key === FOLDERS_KEY) {
-        const incoming = parseFolderArray(value);
-        const vault = parseFolderArray(localStorage.getItem(FOLDERS_VAULT_KEY));
-        const allowDelete = Number(window.__nsAllowFolderDeleteUntil || 0) > Date.now();
+      if (this === window.localStorage && isFolderLikeKey(key)) {
+        let parsed = null;
+        try { parsed = JSON.parse(value); } catch (_) {}
+        if (Array.isArray(parsed)) {
+          const vaultKey = key === FOLDERS_KEY ? FOLDERS_VAULT_KEY : `__ns_vault_${key}`;
+          const incoming = parseFolderArray(parsed);
+          const vault = parseFolderArray(localStorage.getItem(vaultKey));
+          const allowDelete = Number(window.__nsAllowFolderDeleteUntil || 0) > Date.now();
 
-        if (allowDelete) {
-          const incomingIds = new Set(incoming.map((f, idx) => getFolderKeyId(f, idx)));
-          vault.forEach((f, idx) => {
-            const id = getFolderKeyId(f, idx);
-            if (!incomingIds.has(id)) markFolderDeleted(id);
-          });
-          const cleanJson = JSON.stringify(incoming);
-          origSetItem.call(this, FOLDERS_VAULT_KEY, cleanJson);
-          const res = origSetItem.call(this, FOLDERS_KEY, cleanJson);
-          scheduleCloudPush();
-          return res;
-        } else {
-          const merged = mergeFolderLists(incoming, vault);
-          const mergedJson = JSON.stringify(merged);
-          origSetItem.call(this, FOLDERS_VAULT_KEY, mergedJson);
-          const res = origSetItem.call(this, FOLDERS_KEY, mergedJson);
-          scheduleCloudPush();
-          return res;
+          if (allowDelete) {
+            const incomingIds = new Set(incoming.map((f, idx) => getFolderKeyId(f, idx)));
+            vault.forEach((f, idx) => {
+              const id = getFolderKeyId(f, idx);
+              if (!incomingIds.has(id)) markFolderDeleted(id);
+            });
+            const cleanJson = JSON.stringify(incoming);
+            origSetItem.call(this, vaultKey, cleanJson);
+            const res = origSetItem.call(this, key, cleanJson);
+            scheduleCloudPush();
+            return res;
+          } else {
+            const merged = mergeFolderLists(incoming, vault);
+            const mergedJson = JSON.stringify(merged);
+            origSetItem.call(this, vaultKey, mergedJson);
+            const res = origSetItem.call(this, key, mergedJson);
+            scheduleCloudPush();
+            return res;
+          }
         }
       }
       return origSetItem.call(this, key, value);
     };
 
     Storage.prototype.removeItem = function (key) {
-      if (this === window.localStorage && (key === FOLDERS_KEY || key === FOLDERS_VAULT_KEY || key === PERSISTENT_CLAIMS_KEY)) {
+      const allowDelete = Number(window.__nsAllowFolderDeleteUntil || 0) > Date.now();
+      if (
+        this === window.localStorage &&
+        !allowDelete &&
+        (isFolderLikeKey(key) || String(key).startsWith("__ns_vault_") || key === FOLDERS_VAULT_KEY || key === PERSISTENT_CLAIMS_KEY)
+      ) {
         return;
       }
       return origRemoveItem.call(this, key);
@@ -269,15 +287,22 @@
   }
 
   (function bootRestoreFolders() {
-    const current = parseFolderArray(localStorage.getItem(FOLDERS_KEY));
-    const vault = parseFolderArray(localStorage.getItem(FOLDERS_VAULT_KEY));
-    const merged = mergeFolderLists(current, vault);
-    if (merged.length > 0) {
-      const json = JSON.stringify(merged);
-      origSetItem.call(localStorage, FOLDERS_KEY, json);
-      origSetItem.call(localStorage, FOLDERS_VAULT_KEY, json);
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k === FOLDERS_VAULT_KEY || (k && k.startsWith("__ns_vault_"))) {
+        const targetKey = k === FOLDERS_VAULT_KEY ? FOLDERS_KEY : k.replace("__ns_vault_", "");
+        const current = parseFolderArray(localStorage.getItem(targetKey));
+        const vault = parseFolderArray(localStorage.getItem(k));
+        const merged = mergeFolderLists(current, vault);
+        if (merged.length > 0) {
+          const json = JSON.stringify(merged);
+          origSetItem.call(localStorage, targetKey, json);
+          origSetItem.call(localStorage, k, json);
+        }
+      }
     }
   })();
+
 
   // =========================================================================
   // 3. FIREBASE AUTH ANTI-STUCK + FIRESTORE DUAL-BRIDGE (AMAN & RINGAN)
@@ -912,11 +937,19 @@
     scheduleCloudPush();
   }
 
-  function findFolderPromptInput(belajarView) {
-    if (!belajarView) return null;
-    const inputs = belajarView.querySelectorAll("input[type='text'], input:not([type]), textarea");
+    function isElementVisible(el) {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function findFolderPromptInput(container) {
+    if (!container) return null;
+    const inputs = container.querySelectorAll("input[type='text'], input:not([type]), textarea");
     for (const inp of inputs) {
-      if (inp.offsetParent === null) continue;
+      if (!isElementVisible(inp)) continue;
       const ph = (inp.getAttribute("placeholder") || "").toLowerCase();
       if (ph.includes("tanya materi") || ph.includes("rangkuman") || ph.includes("chat") || ph.includes("pertanyaan")) {
         return inp;
@@ -925,41 +958,63 @@
     return null;
   }
 
-  function detectOpenFolderInBelajarView(belajarView) {
-    if (!belajarView || belajarView.classList.contains("hidden") || belajarView.offsetParent === null) return null;
-    const folders = getAllFolders();
-    const viewText = belajarView.textContent || "";
-    const isInsideFolder = /Daftar\s+Folder|Semua\s+Folder/i.test(viewText) && /Chat\s*AI/i.test(viewText);
-    if (!isInsideFolder) return null;
+  function findFolderTabBar(container) {
+    if (!container) return null;
+    const btns = Array.from(container.querySelectorAll("button")).filter(b => isElementVisible(b));
+    const chatBtn = btns.find(b => /Chat\s*AI/i.test((b.textContent || "").trim()));
+    if (!chatBtn) return null;
+    let cur = chatBtn.parentElement;
+    for (let i = 0; i < 3 && cur && cur !== container; i++) {
+      const txt = cur.textContent || "";
+      if (/Rangkuman/i.test(txt) && /Slide/i.test(txt) && /Infografik/i.test(txt)) return cur;
+      cur = cur.parentElement;
+    }
+    return chatBtn.parentElement;
+  }
 
-    const promptInput = findFolderPromptInput(belajarView);
-    const headerCandidates = belajarView.querySelectorAll("h1, h2, h3, strong, span");
+  function getActiveFolderContainer() {
+    const candidates = [];
+    const bv = document.getElementById("belajar-view");
+    if (bv && isElementVisible(bv)) candidates.push(bv);
+    document.querySelectorAll("div.fixed, section.fixed, main, section").forEach(el => {
+      if (el.id === "settings-modal" || el.id === "ns-v2-toast") return;
+      if (!isElementVisible(el)) return;
+      const t = el.textContent || "";
+      if (/Daftar\s+Folder|Semua\s+Folder/i.test(t) && /Chat\s*AI/i.test(t) && /Rangkuman/i.test(t)) {
+        candidates.push(el);
+      }
+    });
+    candidates.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+    return candidates.find(c => findFolderPromptInput(c)) || null;
+  }
+
+  function detectOpenFolderInBelajarView(container) {
+    const root = container || getActiveFolderContainer();
+    if (!root) return null;
+    const folders = getAllFolders();
+    const promptInput = findFolderPromptInput(root);
+    const headerCandidates = root.querySelectorAll("h1, h2, h3, strong, span");
     for (const el of headerCandidates) {
-      if (el.offsetParent === null) continue;
-      if (el.closest("#ns-folder-ai-workspace")) continue;
+      if (!isElementVisible(el)) continue;
+      if (el.closest("#ns-folder-ai-workspace, #ns-folder-bottom-dock")) continue;
       if (promptInput && (el.compareDocumentPosition(promptInput) & Node.DOCUMENT_POSITION_PRECEDING)) continue;
       if (el.children.length > 2) continue;
-
-      const rawTxt = (el.textContent || "").replace(/\bEdit\b/gi, "").trim();
-      const normEl = normalizeText(rawTxt);
+      const normEl = normalizeText((el.textContent || "").replace(/\bEdit\b/gi, "").trim());
       if (!normEl || normEl.length > 80) continue;
-
       const exact = folders.find(f => normalizeText(f.name) === normEl);
       if (exact) {
         window.__nsActiveFolderId = getFolderKeyId(exact, 0);
         return exact;
       }
     }
-
     if (window.__nsActiveFolderId) {
       const byId = folders.find((f, idx) => getFolderKeyId(f, idx) === String(window.__nsActiveFolderId));
       if (byId) return byId;
     }
-
     return folders[0] || { id: "default", name: "Materi Belajar", subject: "Umum", materials: [] };
   }
 
-  function findFullWidthPromptBar(promptInput, belajarView) {
+  functionfindfullWidthPromptBar(promptInput, belajarView) {
     if (!promptInput) return null;
     let curr = promptInput.parentElement;
     while (curr && curr !== belajarView && curr !== document.body) {
@@ -976,11 +1031,12 @@
   }
 
   function sendFolderChatMessage(promptRaw) {
-    const belajarView = document.getElementById("belajar-view");
-    const folder = detectOpenFolderInBelajarView(belajarView);
-    if (!folder) return;
+  const belajarView = document.getElementById("belajar-view");
+  const folder = detectOpenFolderInBelajarView(belajarView);
+  if (!folder) return;
 
-    const inp = findFolderPromptInput(belajarView);
+  const inp = findFolderPromptInput(belajarView);
+
     const text = (promptRaw !== undefined ? String(promptRaw) : (inp ? inp.value : "")).trim();
     if (!text) {
       toast("✏️ Ketik pertanyaanmu terlebih dahulu.");
@@ -1003,48 +1059,69 @@
     renderFolderWorkspace(true);
   }
 
-  function renderFolderWorkspace(force = false) {
-    const belajarView = document.getElementById("belajar-view");
-    if (!belajarView || belajarView.classList.contains("hidden") || belajarView.offsetParent === null) return;
-
-    const folder = detectOpenFolderInBelajarView(belajarView);
-    if (!folder) {
+   function renderFolderWorkspace(force = false) {
+    const container = getActiveFolderContainer();
+    if (!container) {
       const oldWs = document.getElementById("ns-folder-ai-workspace");
       if (oldWs) oldWs.remove();
       return;
     }
 
+    const folder = detectOpenFolderInBelajarView(container);
+    if (!folder) return;
+
     const folderId = getFolderKeyId(folder, 0);
     trackVisitedFolder(folderId);
 
-    const promptInput = findFolderPromptInput(belajarView);
-    const promptBar = findFullWidthPromptBar(promptInput, belajarView);
+    const promptInput = findFolderPromptInput(container);
+    const promptBar = findFullWidthPromptBar(promptInput, container);
+    const tabBar = findFolderTabBar(container);
     if (!promptBar || !promptBar.parentElement) return;
 
-    const outerContainer = promptBar.parentElement;
-    const outerStyle = window.getComputedStyle(outerContainer);
-    if (outerStyle.display === "flex" && !outerStyle.flexDirection.startsWith("column")) {
-      outerContainer.style.display = "block";
+    let dock = document.getElementById("ns-folder-bottom-dock");
+    if (dock && !container.contains(dock)) {
+      dock.remove();
+      dock = null;
     }
-
-    // Hanya sembunyikan sibling output lama — jangan pernah menyentuh nav/footer
-    let sib = promptBar.nextElementSibling;
-    while (sib) {
-      const nextSib = sib.nextElementSibling;
-      if (sib.id !== "ns-folder-ai-workspace" && sib.tagName !== "NAV" && !sib.querySelector("nav, [data-nav-target], #ns-folder-ai-workspace")) {
-        setDisplayIfChanged(sib, "none");
+    if (!dock) {
+      let sib = promptBar.nextElementSibling;
+      while (sib) {
+        const nextSib = sib.nextElementSibling;
+        if (sib.id !== "ns-folder-ai-workspace" && sib.tagName !== "NAV" && !sib.querySelector("nav, [data-nav-target]")) {
+          setDisplayIfChanged(sib, "none");
+        }
+        sib = nextSib;
       }
-      sib = nextSib;
+
+      const mountAnchor = (tabBar && tabBar.parentElement === promptBar.parentElement) ? tabBar : promptBar;
+      const mountParent = mountAnchor.parentElement;
+
+      dock = document.createElement("div");
+      dock.id = "ns-folder-bottom-dock";
+      dock.className = "sticky bottom-0 z-20 w-full mt-3 pt-2.5 pb-2 px-2 bg-white/95 dark:bg-[#16221D]/95 backdrop-blur-sm border-t border-gray-200 dark:border-[#263A32] rounded-b-2xl space-y-2";
+      mountParent.appendChild(dock);
+
+      if (tabBar && !tabBar.contains(promptBar) && !promptBar.contains(tabBar)) {
+        dock.appendChild(tabBar);
+      }
+      dock.appendChild(promptBar);
+
+      if (mountParent !== document.body && mountParent.tagName !== "MAIN") {
+        mountParent.style.display = "flex";
+        mountParent.style.flexDirection = "column";
+      }
     }
 
     let ws = document.getElementById("ns-folder-ai-workspace");
     if (!ws) {
       ws = document.createElement("div");
       ws.id = "ns-folder-ai-workspace";
-      ws.className = "w-full block mt-3 rounded-2xl bg-white dark:bg-[#16221D] border border-gray-200 dark:border-[#263A32] p-4 shadow-xs space-y-3 overflow-hidden";
-      promptBar.insertAdjacentElement("afterend", ws);
-    } else if (ws.previousElementSibling !== promptBar && promptBar.parentElement !== ws) {
-      promptBar.insertAdjacentElement("afterend", ws);
+      ws.className = "w-full block mt-2 rounded-2xl bg-white dark:bg-[#16221D] border border-gray-200 dark:border-[#263A32] p-4 shadow-xs space-y-3 overflow-y-auto";
+      ws.style.minHeight = "48vh";
+      ws.style.maxHeight = "calc(100vh - 250px)";
+    }
+    if (ws.nextElementSibling !== dock && dock.parentElement) {
+      dock.parentElement.insertBefore(ws, dock);
     }
 
     const mat = getFolderMaterialsText(folder);
@@ -1060,25 +1137,7 @@
 
     if (activeFolderTab === "summary") {
       const sum = buildSummaryOutput(folder);
-      ws.innerHTML = `
-        <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-gray-200 dark:border-[#263A32]">
-          <div>
-            <h4 class="text-xs sm:text-sm font-extrabold text-[#1B4332] dark:text-emerald-400">📝 ${esc(sum.title)}</h4>
-            <p class="text-[11px] opacity-75">${esc(sum.overview)}</p>
-          </div>
-          <div class="flex items-center gap-1.5">
-            ${quotaPill}
-            <button type="button" id="ns-copy-summary-btn" class="px-2.5 py-1 rounded-lg bg-[#1B4332] text-white text-[11px] font-bold">📋 Salin</button>
-          </div>
-        </div>
-        <div id="ns-summary-body" class="space-y-2">
-          ${sum.points.map((pt, i) => `
-            <div class="p-3 rounded-xl bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200/80 dark:border-[#263A32] text-xs leading-relaxed break-words">
-              <span class="font-extrabold text-[#1B4332] dark:text-emerald-400 mr-1">${i + 1}.</span> ${esc(pt)}
-            </div>
-          `).join("")}
-        </div>
-      `;
+      ws.innerHTML = `<div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-gray-200 dark:border-[#263A32]"><div><h4 class="text-xs sm:text-sm font-extrabold text-[#1B4332] dark:text-emerald-400">📝 ${esc(sum.title)}</h4><p class="text-[11px] opacity-75">${esc(sum.overview)}</p></div><div class="flex items-center gap-1.5">${quotaPill}<button type="button" id="ns-copy-summary-btn" class="px-2.5 py-1 rounded-lg bg-[#1B4332] text-white text-[11px] font-bold">📋 Salin</button></div></div><div id="ns-summary-body" class="space-y-2">${sum.points.map((pt, i) => `<div class="p-3 rounded-xl bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200/80 dark:border-[#263A32] text-xs leading-relaxed break-words"><span class="font-extrabold text-[#1B4332] dark:text-emerald-400 mr-1">${i + 1}.</span> ${esc(pt)}</div>`).join("")}</div>`;
       return;
     }
 
@@ -1086,113 +1145,30 @@
       const slides = buildSlidesOutput(folder);
       activeSlideIndex = Math.max(0, Math.min(slides.length - 1, activeSlideIndex));
       const cur = slides[activeSlideIndex];
-      ws.innerHTML = `
-        <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-gray-200 dark:border-[#263A32]">
-          <span class="text-xs sm:text-sm font-extrabold text-[#1B4332] dark:text-emerald-400">🎞️ Studio Slide Presentasi</span>
-          <div class="flex items-center gap-1.5">
-            ${quotaPill}
-            <button type="button" id="ns-slide-prev" class="px-2.5 py-1 rounded-lg border border-gray-300 dark:border-[#263A32] text-xs font-bold">◀</button>
-            <span class="text-xs font-extrabold px-2">${activeSlideIndex + 1} / ${slides.length}</span>
-            <button type="button" id="ns-slide-next" class="px-2.5 py-1 rounded-lg border border-gray-300 dark:border-[#263A32] text-xs font-bold">▶</button>
-          </div>
-        </div>
-        <div class="p-4 sm:p-5 rounded-2xl text-white space-y-3" style="background: linear-gradient(135deg, #1B4332 0%, #24553F 100%);">
-          <div class="text-[10px] uppercase tracking-wider font-extrabold text-amber-300">${esc(cur.sub)}</div>
-          <h4 class="text-base sm:text-lg font-extrabold">${esc(cur.heading)}</h4>
-          <ul class="space-y-2 text-xs sm:text-sm text-emerald-50">
-            ${cur.bullets.map(b => `<li class="flex items-start gap-2"><span class="text-amber-400 font-bold">•</span><span class="break-words">${esc(b)}</span></li>`).join("")}
-          </ul>
-        </div>
-      `;
+      ws.innerHTML = `<div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-gray-200 dark:border-[#263A32]"><span class="text-xs sm:text-sm font-extrabold text-[#1B4332] dark:text-emerald-400">🎞️ Studio Slide Presentasi</span><div class="flex items-center gap-1.5">${quotaPill}<button type="button" id="ns-slide-prev" class="px-2.5 py-1 rounded-lg border border-gray-300 dark:border-[#263A32] text-xs font-bold">◀</button><span class="text-xs font-extrabold px-2">${activeSlideIndex + 1} / ${slides.length}</span><button type="button" id="ns-slide-next" class="px-2.5 py-1 rounded-lg border border-gray-300 dark:border-[#263A32] text-xs font-bold">▶</button></div></div><div class="p-4 sm:p-5 rounded-2xl text-white space-y-3" style="background: linear-gradient(135deg, #1B4332 0%, #24553F 100%);"><div class="text-[10px] uppercase tracking-wider font-extrabold text-amber-300">${esc(cur.sub)}</div><h4 class="text-base sm:text-lg font-extrabold">${esc(cur.heading)}</h4><ul class="space-y-2 text-xs sm:text-sm text-emerald-50">${cur.bullets.map(b => `<li class="flex items-start gap-2"><span class="text-amber-400 font-bold">•</span><span class="break-words">${esc(b)}</span></li>`).join("")}</ul></div>`;
       return;
     }
 
     if (activeFolderTab === "infographic") {
       const points = extractKeySentences(mat.combinedText, 4);
-      ws.innerHTML = `
-        <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-gray-200 dark:border-[#263A32]">
-          <span class="text-xs sm:text-sm font-extrabold text-[#1B4332] dark:text-emerald-400">📊 Infografik Visual Materi</span>
-          ${quotaPill}
-        </div>
-        <div class="rounded-2xl border border-amber-300/70 dark:border-amber-700/50 overflow-hidden">
-          <div class="p-4 bg-[#1B4332] text-white">
-            <div class="text-[10px] font-extrabold uppercase tracking-wider text-amber-300">INFOGRAFIK RINGKAS • ${esc(folder.subject || "MATA PELAJARAN")}</div>
-            <h4 class="text-base font-extrabold mt-0.5">${esc(folder.name || "Materi Belajar")}</h4>
-            <p class="text-[11px] text-emerald-100 mt-0.5">Total Sumber Dianalisis: ${mat.count} Dokumen</p>
-          </div>
-          <div class="p-3.5 bg-[#F8FAF8] dark:bg-[#0D1512] grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            ${(points.length > 0 ? points : ["Tambahkan sumber PDF/Word/Catatan untuk memvisualisasikan poin utama."]).map((pt, i) => `
-              <div class="p-3 rounded-xl bg-white dark:bg-[#16221D] border border-gray-200 dark:border-[#263A32] space-y-1">
-                <span class="inline-block px-2 py-0.5 rounded-md bg-amber-500 text-white text-[10px] font-extrabold">POIN #${i + 1}</span>
-                <p class="text-xs leading-relaxed break-words">${esc(pt)}</p>
-              </div>
-            `).join("")}
-          </div>
-        </div>
-      `;
+      ws.innerHTML = `<div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-gray-200 dark:border-[#263A32]"><span class="text-xs sm:text-sm font-extrabold text-[#1B4332] dark:text-emerald-400">📊 Infografik Visual Materi</span>${quotaPill}</div><div class="rounded-2xl border border-amber-300/70 dark:border-amber-700/50 overflow-hidden"><div class="p-4 bg-[#1B4332] text-white"><div class="text-[10px] font-extrabold uppercase tracking-wider text-amber-300">INFOGRAFIK RINGKAS • ${esc(folder.subject || "MATA PELAJARAN")}</div><h4 class="text-base font-extrabold mt-0.5">${esc(folder.name || "Materi Belajar")}</h4><p class="text-[11px] text-emerald-100 mt-0.5">Total Sumber Dianalisis: ${mat.count} Dokumen</p></div><div class="p-3.5 bg-[#F8FAF8] dark:bg-[#0D1512] grid grid-cols-1 sm:grid-cols-2 gap-2.5">${(points.length > 0 ? points : ["Tambahkan sumber PDF/Word/Catatan untuk memvisualisasikan poin utama."]).map((pt, i) => `<div class="p-3 rounded-xl bg-white dark:bg-[#16221D] border border-gray-200 dark:border-[#263A32] space-y-1"><span class="inline-block px-2 py-0.5 rounded-md bg-amber-500 text-white text-[10px] font-extrabold">POIN #${i + 1}</span><p class="text-xs leading-relaxed break-words">${esc(pt)}</p></div>`).join("")}</div></div>`;
       return;
     }
 
     const chatBubbles = chats.length === 0
-      ? `
-        <div class="p-3.5 rounded-xl bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200/80 dark:border-[#263A32] space-y-2.5">
-          <div class="text-xs font-extrabold text-[#1B4332] dark:text-emerald-400">🤖 Tutor AI Siap Membantu (${esc(folder.name || "Folder")})</div>
-          <p class="text-xs opacity-80 leading-relaxed break-words">
-            ${mat.count > 0
-              ? `Saya sudah membaca <strong>${mat.count} sumber materi</strong> khusus di folder <strong>${esc(folder.name)}</strong> (${esc(mat.titles.join(", "))}). Ketik pertanyaan di atas atau pilih topik cepat di bawah:`
-              : `Folder <strong>${esc(folder.name)}</strong> belum memiliki sumber materi. Klik <strong>+ Tambah Sumber</strong> di atas untuk mengunggah PDF, Word, foto catatan, atau teks.`}
-          </p>
-          <div class="flex flex-wrap gap-1.5">
-            <button type="button" data-quick-chat="Jelaskan inti materi utama di folder ini" class="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#16221D] border border-gray-300 dark:border-[#263A32] text-[11px] font-bold hover:border-amber-500">✨ Jelaskan inti materi</button>
-            <button type="button" data-quick-chat="Buatkan 3 soal latihan beserta pembahasannya" class="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#16221D] border border-gray-300 dark:border-[#263A32] text-[11px] font-bold hover:border-amber-500">📝 Buat 3 soal latihan</button>
-            <button type="button" data-quick-chat="Apa poin paling penting untuk ujian?" class="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#16221D] border border-gray-300 dark:border-[#263A32] text-[11px] font-bold hover:border-amber-500">🎯 Poin penting ujian</button>
-          </div>
-        </div>
-      `
-      : chats.map(msg => {
-          if (msg.role === "user") {
-            return `
-              <div class="flex justify-end">
-                <div class="max-w-[85%] px-3.5 py-2.5 rounded-2xl rounded-br-sm bg-[#1B4332] text-white text-xs leading-relaxed break-words shadow-2xs">
-                  ${esc(msg.text)}
-                </div>
-              </div>
-            `;
-          }
-          const formatted = esc(msg.text)
-            .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-            .replace(/\n/g, "<br>");
-          return `
-            <div class="flex justify-start">
-              <div class="max-w-[95%] px-3.5 py-2.5 rounded-2xl rounded-bl-sm bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200 dark:border-[#263A32] text-xs leading-relaxed break-words space-y-1">
-                <div class="text-[10px] font-extrabold text-amber-600 dark:text-amber-400">🤖 Tutor AI Nation Study</div>
-                <div>${formatted}</div>
-              </div>
-            </div>
-          `;
-        }).join("");
+      ? `<div class="p-3.5 rounded-xl bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200/80 dark:border-[#263A32] space-y-2.5"><div class="text-xs font-extrabold text-[#1B4332] dark:text-emerald-400">🤖 Tutor AI Siap Membantu (${esc(folder.name || "Folder")})</div><p class="text-xs opacity-80 leading-relaxed break-words">${mat.count > 0 ? `Saya sudah membaca <strong>${mat.count} sumber materi</strong> khusus di folder <strong>${esc(folder.name)}</strong> (${esc(mat.titles.join(", "))}). Ketik pertanyaan di bawah atau pilih topik cepat:` : `Folder <strong>${esc(folder.name)}</strong> belum memiliki sumber materi. Klik <strong>+ Tambah Sumber</strong> di atas untuk mengunggah PDF, Word, foto catatan, atau teks.`}</p><div class="flex flex-wrap gap-1.5"><button type="button" data-quick-chat="Jelaskan inti materi utama di folder ini" class="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#16221D] border border-gray-300 dark:border-[#263A32] text-[11px] font-bold hover:border-amber-500">✨ Jelaskan inti materi</button><button type="button" data-quick-chat="Buatkan 3 soal latihan beserta pembahasannya" class="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#16221D] border border-gray-300 dark:border-[#263A32] text-[11px] font-bold hover:border-amber-500">📝 Buat 3 soal latihan</button><button type="button" data-quick-chat="Apa poin paling penting untuk ujian?" class="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#16221D] border border-gray-300 dark:border-[#263A32] text-[11px] font-bold hover:border-amber-500">🎯 Poin penting ujian</button></div></div>`
+      : chats.map(msg => msg.role === "user"
+        ? `<div class="flex justify-end"><div class="max-w-[85%] px-3.5 py-2.5 rounded-2xl rounded-br-sm bg-[#1B4332] text-white text-xs leading-relaxed break-words shadow-2xs">${esc(msg.text)}</div></div>`
+        : `<div class="flex justify-start"><div class="max-w-[95%] px-3.5 py-2.5 rounded-2xl rounded-bl-sm bg-[#F4F7F4] dark:bg-[#0D1512] border border-gray-200 dark:border-[#263A32] text-xs leading-relaxed break-words space-y-1"><div class="text-[10px] font-extrabold text-amber-600 dark:text-amber-400">🤖 Tutor AI Nation Study</div><div>${esc(msg.text).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/\n/g, "<br>")}</div></div></div>`
+      ).join("");
 
-    ws.innerHTML = `
-      <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-gray-200 dark:border-[#263A32]">
-        <div class="flex items-center gap-1.5">
-          <span class="text-xs font-extrabold text-[#1B4332] dark:text-emerald-400">💬 Ruang Diskusi Tutor AI</span>
-          <span class="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 text-[10px] font-bold text-[#1B4332] dark:text-emerald-300">${mat.count} Sumber</span>
-        </div>
-        <div class="flex items-center gap-1.5">
-          ${quotaPill}
-          ${chats.length > 0 ? `<button type="button" id="ns-clear-folder-chat" class="px-2 py-0.5 rounded-md text-[10px] font-bold text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30">Bersihkan</button>` : ""}
-        </div>
-      </div>
-      <div id="ns-chat-messages-scroll" class="space-y-2.5 max-h-[360px] overflow-y-auto pr-1">
-        ${chatBubbles}
-      </div>
-    `;
-
-    const scrollBox = document.getElementById("ns-chat-messages-scroll");
-    if (scrollBox) scrollBox.scrollTop = scrollBox.scrollHeight;
+    ws.innerHTML = `<div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-gray-200 dark:border-[#263A32]"><div class="flex items-center gap-1.5"><span class="text-xs font-extrabold text-[#1B4332] dark:text-emerald-400">💬 Ruang Diskusi Tutor AI</span><span class="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 text-[10px] font-bold text-[#1B4332] dark:text-emerald-300">${mat.count} Sumber</span></div><div class="flex items-center gap-1.5">${quotaPill}${chats.length > 0 ? `<button type="button" id="ns-clear-folder-chat" class="px-2 py-0.5 rounded-md text-[10px] font-bold text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30">Bersihkan</button>` : ""}</div></div><div id="ns-chat-messages-scroll" class="space-y-2.5">${chatBubbles}</div>`;
+    ws.scrollTop = ws.scrollHeight;
   }
 
-  // =========================================================================
+
+  
+  ============================================================================
   // 6. LEVEL 0–500 (VIP 3 BULAN), MISI, TANTANGAN & PENCAPAIAN MODE SULIT
   // =========================================================================
   const RANK_TIERS = [
@@ -1334,7 +1310,20 @@
   }
 
   function getLevelRewardDefinition(lvl) {
-    const levelNum = Math.max(1, Math.min(MAX_LEVEL, Number(lvl) || 1));
+      const levelNum = Math.max(0, Math.min(MAX_LEVEL, Number(lvl) || 0));
+  if (levelNum === 0) {
+    return {
+      level: 0,
+      isMega: false,
+      badge: "🌱 Perintis Belajar (Level Awal 0)",
+      desc: "Titik awal Jalur Level 0–500 • Kumpulkan XP untuk naik hingga Lv. 500!",
+      coins: 0,
+      vipDays: 0,
+      shields: 0,
+      title: "Perintis Belajar",
+    };
+  }
+
 
     if (levelNum === 500) {
       return {
@@ -1479,23 +1468,20 @@
   }
 
   // Deteksi kontainer Profil secara ketat agar tidak salah menyembunyikan tab lain
-  function getVisibleProfileRoot() {
-    const known = document.getElementById("profile-view") || document.getElementById("profil-view");
-    if (known && !known.classList.contains("hidden") && known.offsetParent !== null) {
-      return known;
+    function getVisibleProfileRoot() {
+    for (const id of ["profile-view", "profil-view", "akun-view", "rank-view"]) {
+      const el = document.getElementById(id);
+      if (el && isElementVisible(el)) return el;
     }
     const headers = document.querySelectorAll("h1, h2, h3, h4, span, div");
     for (const el of headers) {
-      if (el.offsetParent === null) continue;
-      if (el.children.length > 2) continue;
-      if (el.closest("#belajar-view, #settings-modal, #ns-folder-ai-workspace, nav")) continue;
+      if (!isElementVisible(el) || el.children.length > 3) continue;
+      if (el.closest("#settings-modal, #ns-folder-ai-workspace, #ns-folder-bottom-dock, nav")) continue;
       const t = (el.textContent || "").trim();
-      if (/^Toko\s+Hadiah|^Jalur\s+(100|500)\s+Level/i.test(t)) {
+      if (t.length <= 95 && /Toko\s+Hadiah|Jalur\s+(100|500)\s+Level/i.test(t)) {
         let p = el.parentElement;
         for (let i = 0; i < 6 && p && p !== document.body; i++) {
-          if (p.tagName === "SECTION" || p.tagName === "MAIN" || (p.id && /profile|profil/i.test(p.id))) {
-            return p;
-          }
+          if (p.tagName === "MAIN" || (p.id && /view|tab|profile|profil|akun|rank/i.test(p.id))) return p;
           p = p.parentElement;
         }
         return document.querySelector("main") || document.body;
@@ -1506,22 +1492,22 @@
 
   function findProfileSectionCard(root, regex) {
     if (!root) return null;
-    const forbiddenIds = new Set(["profile-view", "profil-view", "home-view", "belajar-view", "app", "root", "settings-modal"]);
+    const forbiddenIds = new Set(["profile-view", "profil-view", "akun-view", "rank-view", "home-view", "belajar-view", "app", "root", "settings-modal"]);
     const els = root.querySelectorAll("h1, h2, h3, h4, p, span, div");
     for (const el of els) {
-      if (el.offsetParent === null) continue;
-      if (el.closest("#ns-level-status-card, #ns-roadmap-500-card, #ns-hard-missions-card, #ns-hard-achievements-card, #ns-folder-ai-workspace, #belajar-view, #settings-modal, nav")) continue;
-      if (el.children.length > 2) continue;
+      if (!isElementVisible(el)) continue;
+      if (el.closest("#ns-level-status-card, #ns-roadmap-500-card, #ns-hard-missions-card, #ns-hard-achievements-card, #ns-folder-ai-workspace, #ns-folder-bottom-dock, #settings-modal, nav")) continue;
+      if (el.children.length > 3) continue;
       const t = (el.textContent || "").trim();
-      if (!t || t.length > 95 || !regex.test(t)) continue;
+      if (!t || t.length > 100 || !regex.test(t)) continue;
 
       let curr = el;
-      for (let d = 0; d < 5 && curr && curr !== root && curr !== document.body; d++) {
-        if (forbiddenIds.has(curr.id) || curr.tagName === "MAIN" || curr.tagName === "SECTION") break;
+      for (let d = 0; d < 6 && curr && curr !== root && curr !== document.body; d++) {
+        if (forbiddenIds.has(curr.id) || curr.tagName === "MAIN") break;
         if (curr.querySelector("nav, #ns-level-status-card, #ns-roadmap-500-card, #ns-hard-missions-card, #ns-hard-achievements-card")) break;
         const boxText = curr.textContent || "";
-        if (!regex.test("Toko Hadiah") && /Toko\s+Hadiah|Sertifikat\s+Pencapaian|Sinkronisasi|Cadangkan|Keluar/i.test(boxText)) break;
-        if (curr.tagName === "DIV" && /rounded|border|shadow/i.test(curr.className || "")) {
+        if (!regex.test("Toko Hadiah") && /Toko\s+Hadiah/i.test(boxText) && /Jalur\s+(100|500)\s+Level/i.test(boxText)) break;
+        if ((curr.tagName === "DIV" || curr.tagName === "SECTION") && /rounded|border|shadow/i.test(curr.className || "") && boxText.length > 25) {
           return curr;
         }
         curr = curr.parentElement;
@@ -1530,7 +1516,7 @@
     return null;
   }
 
-  function buildLevelStatusCardHTML(p, st, rankInfo, mState) {
+    function buildLevelStatusCardHTML(p, st, rankInfo, mState) {
     const vipActive = isVipActive(p);
     const streakDays = Number(p.streak) || 1;
     const shields = Number(p.streakShields) || 0;
@@ -1598,27 +1584,25 @@
     `;
   }
 
-  function buildRoadmap500HTML(st, claims) {
-    const totalPages = Math.ceil(MAX_LEVEL / PER_PAGE);
+    function buildRoadmap500HTML(st, claims) {
+    const totalPages = Math.ceil((MAX_LEVEL + 1) / PER_PAGE);
     if (roadmapPage === null) {
-      let target = Math.max(1, st.level);
-      for (let l = 1; l <= st.level; l++) {
-        if (!claims.levels.includes(l)) { target = l; break; }
-      }
-      roadmapPage = Math.max(1, Math.min(totalPages, Math.ceil(target / PER_PAGE)));
+      roadmapPage = Math.max(1, Math.min(totalPages, Math.floor(Math.max(0, st.level) / PER_PAGE) + 1));
     }
     roadmapPage = Math.max(1, Math.min(totalPages, Number(roadmapPage) || 1));
 
-    const startLvl = (roadmapPage - 1) * PER_PAGE + 1;
+    const startLvl = (roadmapPage - 1) * PER_PAGE;
     const endLvl = Math.min(MAX_LEVEL, startLvl + PER_PAGE - 1);
     let listHtml = "";
 
     for (let lvl = startLvl; lvl <= endLvl; lvl++) {
       const def = getLevelRewardDefinition(lvl);
-      const isClaimed = claims.levels.includes(lvl);
+      const isClaimed = lvl > 0 && claims.levels.includes(lvl);
       const isUnlocked = st.level >= lvl;
 
-      const btnHtml = isClaimed
+      const btnHtml = lvl === 0
+        ? `<span class="px-3 py-1.5 rounded-xl bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 text-xs font-extrabold shrink-0">✓ Aktif</span>`
+        : isClaimed
         ? `<button type="button" disabled class="px-3 py-1.5 rounded-xl bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 text-xs font-extrabold shrink-0">✓ Diklaim</button>`
         : isUnlocked
         ? `<button type="button" data-claim-lvl500="${lvl}" class="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold shrink-0">Klaim Hadiah</button>`
@@ -1648,20 +1632,20 @@
           <h4 class="text-xs sm:text-sm font-extrabold">🏆 Jalur Level 0–500 & Hadiah Akhir VIP 3 Bulan</h4>
           <p class="text-[11px] opacity-75">Levelmu: <strong>Lv. ${st.level}/500</strong> (${totalPages} Halaman) • Lv. 250 = <strong>VIP 1 Bulan</strong> • Lv. 500 = <strong>VIP 3 Bulan (90 Hari)</strong></p>
         </div>
-
         <div class="flex flex-wrap items-center gap-1.5">
           <button type="button" id="ns-rm-prev" class="px-2.5 py-1 rounded-lg border border-gray-300 dark:border-[#263A32] text-xs font-bold">←</button>
           <span class="px-2.5 py-1 rounded-lg bg-[#F4F7F4] dark:bg-[#0D1512] text-xs font-extrabold">Hal. ${roadmapPage}/${totalPages}</span>
           <button type="button" id="ns-rm-next" class="px-2.5 py-1 rounded-lg border border-gray-300 dark:border-[#263A32] text-xs font-bold">→</button>
-          <button type="button" data-jump-lvl="${Math.max(1, st.level)}" class="px-2.5 py-1 rounded-lg bg-[#1B4332] text-white text-[11px] font-bold">📍 Lv.${st.level}</button>
+          <button type="button" data-jump-lvl="0" class="px-2.5 py-1 rounded-lg border border-gray-300 dark:border-[#263A32] text-[11px] font-bold">Lv.0</button>
+          <button type="button" data-jump-lvl="${Math.max(0, st.level)}" class="px-2.5 py-1 rounded-lg bg-[#1B4332] text-white text-[11px] font-bold">📍 Lv.${st.level}</button>
           <button type="button" data-jump-lvl="250" class="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 text-[11px] font-extrabold">Lv.250</button>
           <button type="button" data-jump-lvl="500" class="px-2.5 py-1 rounded-lg bg-amber-500 text-white text-[11px] font-extrabold">Lv.500 (VIP 3 Bln) ⏭️</button>
         </div>
-
         <div class="space-y-2">${listHtml}</div>
       </div>
     `;
   }
+
 
   function buildHardMissionsHTML(missionState, cap) {
     const rows = MISSION_DEFS.map(m => {
@@ -1749,20 +1733,89 @@
     `;
   }
 
+    const MONTH_MAP_ID = {
+    januari: "01", februari: "02", maret: "03", april: "04", mei: "05", juni: "06",
+    juli: "07", agustus: "08", september: "09", oktober: "10", november: "11", desember: "12",
+  };
+
   function syncCheckInButtonPersistence() {
     const today = getTodayISO();
     const claims = getPersistentClaims();
-    if (!claims.checkInDates.includes(today)) return;
+    let claimsChanged = false;
 
-    document.querySelectorAll("button").forEach(btn => {
-      if (btn.disabled || btn.offsetParent === null) return;
-      const txt = (btn.textContent || "").trim();
-      if (/^🎁?\s*Check-In\s*\(/i.test(txt)) {
-        btn.disabled = true;
-        btn.className = "w-full py-2.5 px-4 rounded-xl bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 text-xs font-extrabold cursor-default";
-        btn.textContent = "✓ Sudah Check-In Hari Ini";
+    if (claims.checkInDates.includes(today)) {
+      document.querySelectorAll("button").forEach(btn => {
+        if (btn.disabled || !isElementVisible(btn)) return;
+        const txt = (btn.textContent || "").trim();
+        if (/^🎁?\s*Check-In\s*\(/i.test(txt)) {
+          btn.disabled = true;
+          btn.className = "w-full py-2.5 px-4 rounded-xl bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 text-xs font-extrabold cursor-default";
+          btn.textContent = "✓ Sudah Check-In Hari Ini";
+        }
+      });
+    }
+
+    const calHeading = Array.from(document.querySelectorAll("h1, h2, h3, h4, div, span")).find(
+      el => isElementVisible(el) && el.children.length <= 2 && /Kalender\s*&\s*Check-In\s*Harian/i.test((el.textContent || "").trim())
+    );
+    const calCard = calHeading ? calHeading.closest("div.rounded-2xl, div.rounded-xl, section") : null;
+    if (calCard) {
+      const mMatch = (calCard.textContent || "").match(/\b(Januari|Februari|Maret|April|Mei|Juni|Juli|Agustus|September|Oktober|November|Desember)\s+(20\d{2})\b/i);
+      if (mMatch) {
+        const yyyy = mMatch[2];
+        const mm = MONTH_MAP_ID[mMatch[1].toLowerCase()];
+        const cells = Array.from(calCard.querySelectorAll("button, div")).filter(c => {
+          if (!isElementVisible(c) || c.children.length > 2) return false;
+          const r = c.getBoundingClientRect();
+          if (r.width > 72 || r.height > 72 || r.width < 22) return false;
+          return /^\d{1,2}✓?$/.test((c.textContent || "").replace(/\s+/g, ""));
+        });
+
+        cells.forEach(cell => {
+          const clean = (cell.textContent || "").replace(/\s+/g, "");
+          const dayNum = clean.replace("✓", "");
+          if (Number(dayNum) < 1 || Number(dayNum) > 31) return;
+          const iso = `${yyyy}-${mm}-${String(dayNum).padStart(2, "0")}`;
+          const alreadyGreen = clean.includes("✓");
+
+          if (alreadyGreen && !claims.checkInDates.includes(iso)) {
+            claims.checkInDates.push(iso);
+            claimsChanged = true;
+          }
+          if (claims.checkInDates.includes(iso) && !alreadyGreen) {
+            cell.style.backgroundColor = "#1B4332";
+            cell.style.borderColor = "#1B4332";
+            cell.style.color = "#FFFFFF";
+            cell.innerHTML = `<div class="leading-none font-extrabold">${dayNum}</div><div class="text-[10px] leading-none text-emerald-200 mt-0.5">✓</div>`;
+          }
+        });
       }
-    });
+
+      if (claimsChanged) {
+        claims.checkInDates = Array.from(new Set(claims.checkInDates)).sort();
+        savePersistentClaims(claims);
+      }
+
+      const totalDays = claims.checkInDates.length;
+      if (totalDays > 0) {
+        const p = getProfileSafe();
+        if ((Number(p.streak) || 0) < totalDays) {
+          p.streak = totalDays;
+          saveProfileSafe(p);
+        }
+        calCard.querySelectorAll("p, div, span").forEach(node => {
+          if (/Total\s+kehadiran\s+belajar:/i.test(node.textContent || "") && node.children.length <= 3) {
+            node.childNodes.forEach(ch => {
+              if (ch.nodeType === 3 && /\d+\s*Hari/i.test(ch.nodeValue)) {
+                ch.nodeValue = ch.nodeValue.replace(/\d+\s*Hari/i, `${totalDays} Hari`);
+              } else if (ch.nodeType === 1 && /^\d+\s*Hari$/i.test((ch.textContent || "").trim())) {
+                if (ch.textContent !== `${totalDays} Hari`) ch.textContent = `${totalDays} Hari`;
+              }
+            });
+          }
+        });
+      }
+    }
   }
 
   function hideProfileInjectedCards() {
@@ -1856,16 +1909,19 @@
         // 3. Misi & Tantangan Harian (Mode Sulit)
         const oldMissions = findProfileSectionCard(profileRoot, /Misi\s*&\s*Tantangan\s+Harian|Misi\s+Harian/i);
         let missionCard = document.getElementById("ns-hard-missions-card");
-        if (oldMissions && oldMissions.parentElement) {
+        const mAnchor = oldMissions || roadmapCard || levelStatusCard;
+        if (mAnchor && mAnchor.parentElement) {
           if (!missionCard) {
             missionCard = document.createElement("div");
             missionCard.id = "ns-hard-missions-card";
             missionCard.className = "w-full my-3 p-4 rounded-2xl bg-white dark:bg-[#16221D] border border-gray-200 dark:border-[#263A32] shadow-2xs";
           }
-          if (missionCard.previousElementSibling !== oldMissions) {
-            oldMissions.insertAdjacentElement("afterend", missionCard);
+          if (missionCard.previousElementSibling !== mAnchor) {
+            mAnchor.insertAdjacentElement("afterend", missionCard);
           }
-          setDisplayIfChanged(oldMissions, "none");
+          if (oldMissions && oldMissions !== missionCard) {
+            setDisplayIfChanged(oldMissions, "none");
+          }
           setDisplayIfChanged(missionCard, "");
           const nextMHtml = buildHardMissionsHTML(mState, cap);
           if (missionCard.dataset.rendered !== nextMHtml) {
@@ -1879,16 +1935,19 @@
         // 4. Pencapaian & Rekor Belajar (Mode Sulit & Klaim Permanen)
         const oldAchievements = findProfileSectionCard(profileRoot, /Pencapaian\s*&\s*Rekor\s+Belajar|Pencapaian\s+Karier/i);
         let achCard = document.getElementById("ns-hard-achievements-card");
-        if (oldAchievements && oldAchievements.parentElement) {
+        const aAnchor = oldAchievements || missionCard || roadmapCard || levelStatusCard;
+        if (aAnchor && aAnchor.parentElement) {
           if (!achCard) {
             achCard = document.createElement("div");
             achCard.id = "ns-hard-achievements-card";
             achCard.className = "w-full my-3 p-4 rounded-2xl bg-white dark:bg-[#16221D] border border-gray-200 dark:border-[#263A32] shadow-2xs";
           }
-          if (achCard.previousElementSibling !== oldAchievements) {
-            oldAchievements.insertAdjacentElement("afterend", achCard);
+          if (achCard.previousElementSibling !== aAnchor) {
+            aAnchor.insertAdjacentElement("afterend", achCard);
           }
-          setDisplayIfChanged(oldAchievements, "none");
+          if (oldAchievements && oldAchievements !== achCard) {
+            setDisplayIfChanged(oldAchievements, "none");
+          }
           setDisplayIfChanged(achCard, "");
           const nextAHtml = buildHardAchievementsHTML(p, st, claims);
           if (achCard.dataset.rendered !== nextAHtml) {
@@ -1898,7 +1957,6 @@
         } else if (achCard) {
           setDisplayIfChanged(achCard, "none");
         }
-      }
 
       syncCheckInButtonPersistence();
       renderFolderWorkspace(false);
@@ -1921,10 +1979,11 @@
     }
   }, true);
 
-  document.addEventListener("keydown", function (e) {
+
+    document.addEventListener("keydown", function (e) {
     if (e.key === "Enter" && !e.shiftKey) {
-      const belajarView = document.getElementById("belajar-view");
-      if (belajarView && !belajarView.classList.contains("hidden") && belajarView.contains(e.target)) {
+      const belajarView = getActiveFolderContainer();
+      if (belajarView && belajarView.contains(e.target)) {
         if (e.target.matches("input, textarea") && detectOpenFolderInBelajarView(belajarView)) {
           e.preventDefault();
           e.stopPropagation();
@@ -1934,19 +1993,35 @@
     }
   }, true);
 
-  document.addEventListener("click", function (e) {
+    document.addEventListener("click", function (e) {
     const btn = e.target.closest("button, [role='button'], div.cursor-pointer");
 
-    // Check-In Harian Permanen
+    // Check-In Harian Permanen //
     if (btn && /^🎁?\s*Check-In\s*\(/i.test((btn.textContent || "").trim())) {
-      e.preventDefault();
-      e.stopPropagation();
-      handleDailyCheckInClick();
+      const today = getTodayISO();
+      const claims = getPersistentClaims();
+      if (claims.checkInDates.includes(today)) {
+        e.preventDefault();
+        e.stopPropagation();
+        toast("✓ Kamu sudah Check-In hari ini!");
+        return;
+      }
+      setTimeout(() => {
+        const c = getPersistentClaims();
+        if (!c.checkInDates.includes(today)) {
+          c.checkInDates.push(today);
+          c.checkInDates = Array.from(new Set(c.checkInDates)).sort();
+          savePersistentClaims(c);
+        }
+        syncCheckInButtonPersistence();
+        scheduleSync(120);
+      }, 150);
       return;
     }
 
-    if (btn && btn.closest("#belajar-view")) {
-      const belajarView = document.getElementById("belajar-view");
+      const activeFolderBox = getActiveFolderContainer();
+    if (btn && (btn.closest("#belajar-view") || (activeFolderBox && activeFolderBox.contains(btn)))) {
+      const belajarView = activeFolderBox || document.getElementById("belajar-view");
       const btnText = (btn.textContent || "").trim();
       const titleAttr = (btn.getAttribute("title") || btn.getAttribute("aria-label") || "").toLowerCase();
 
@@ -2022,7 +2097,7 @@
       return;
     }
     if (e.target.closest("#ns-clear-folder-chat")) {
-      const folder = detectOpenFolderInBelajarView(document.getElementById("belajar-view"));
+      const folder = detectOpenFolderInBelajarView(getActiveFolderContainer());
       if (folder) {
         saveFolderChats(getFolderKeyId(folder, 0), []);
         renderFolderWorkspace(true);
@@ -2061,7 +2136,7 @@
       return;
     }
     if (e.target.closest("#ns-rm-next")) {
-      roadmapPage = Math.min(Math.ceil(MAX_LEVEL / PER_PAGE), (roadmapPage || 1) + 1);
+      roadmapPage = Math.min(Math.ceil((MAX_LEVEL + 1) / PER_PAGE), (roadmapPage || 1) + 1);
       const rm = document.getElementById("ns-roadmap-500-card");
       if (rm) rm.dataset.rendered = "";
       scheduleSync(20);
@@ -2069,8 +2144,8 @@
     }
     const jumpBtn = e.target.closest("[data-jump-lvl]");
     if (jumpBtn) {
-      const target = Number(jumpBtn.getAttribute("data-jump-lvl")) || 1;
-      roadmapPage = Math.max(1, Math.min(Math.ceil(MAX_LEVEL / PER_PAGE), Math.ceil(target / PER_PAGE)));
+      const target = Number(jumpBtn.getAttribute("data-jump-lvl")) || 0;
+      roadmapPage = Math.max(1, Math.min(Math.ceil((MAX_LEVEL + 1) / PER_PAGE), Math.floor(target / PER_PAGE) + 1));
       const rm = document.getElementById("ns-roadmap-500-card");
       if (rm) rm.dataset.rendered = "";
       scheduleSync(20);
